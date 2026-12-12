@@ -6,20 +6,19 @@ Takes Team 1's Reader OCR JSON, masks personal data in **text and images**, and 
 
 ```bash
 # Text-only (same as before)
-python pii_shield.py <folder or file> [<more folders>...] masked_output.json
+python -m squad2_pii.pii_shield <folder or file> [<more folders>...] masked_output.json
 
 # Text + masked images  (images written next to the JSON by default)
-python pii_shield.py <folder> ... masked_output.json --images
+python -m squad2_pii.pii_shield <folder> ... masked_output.json --images
 
 # Text + masked images into a chosen directory
-python pii_shield.py <folder> ... masked_output.json --images ./masked_images
+python -m squad2_pii.pii_shield <folder> ... masked_output.json --images ./masked_images
 
 # Testing only: also emit text for pages the Reader held
-python pii_shield.py <folder> masked_testing.json --include-held --images
+python -m squad2_pii.pii_shield <folder> masked_testing.json --include-held --images
 
-# Independent leak checks
-python tools/verify_masking.py <TD folder> masked_output.json
-python tools/verify_patients.py <Patient_xx root> masked_output.json
+# Recall / release gate on a labelled set (see VALIDATION.md)
+python -m eval.recall_eval my_cases.json --min-recall 0.995
 ```
 
 Image masking uses Pillow, which is installed by the parent `Sprint-2_Team-3/requirements.txt`. Install dependencies once from the parent folder; do not install a separate module-specific requirements file. The Supabase runner loads the single `.env` file from the parent folder.
@@ -136,6 +135,6 @@ Hospital letterhead addresses and phone numbers above the first patient identifi
 
 ## Accuracy
 
-No detector can guarantee 100%. Measure it: `python -m squad2_pii.eval.recall_eval your_cases.json`
+No detector can guarantee 100%. Measure it: `python -m eval.recall_eval your_cases.json`
 (labelled real, de-identified OCR text). Target >= 99.5% recall per identifier type, tune for recall over
 precision, and send `needs_human_review` pages to a person. The built-in cases are a smoke test only.

@@ -4,9 +4,9 @@ Each case is (text, [secret strings that MUST disappear], [clinical strings that
 Secrets and keep-strings are matched as exact substrings of the masked output, so the numbers are
 real end-to-end results, not detector internals.
 
-    python -m squad2_pii.eval.recall_eval                 # built-in messy cases
-    python -m squad2_pii.eval.recall_eval my_cases.json   # your own: [{"text":..,"secrets":[..],"keep":[..],"kind":".."}]
-    python -m squad2_pii.eval.recall_eval my_cases.json --min-recall 0.995   # release gate (exit 1 if not met)
+    python -m eval.recall_eval                 # built-in messy cases
+    python -m eval.recall_eval my_cases.json   # your own: [{"text":..,"secrets":[..],"keep":[..],"kind":".."}]
+    python -m eval.recall_eval my_cases.json --min-recall 0.995   # release gate (exit 1 if not met)
 
 The gate uses the one-sided 95% lower confidence bound of recall per kind, not the raw ratio: zero misses
 in 20 examples only proves recall >= 86%. To claim 99.5% you need >= 598 labelled examples of each kind with

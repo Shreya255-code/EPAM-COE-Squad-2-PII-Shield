@@ -17,7 +17,7 @@ protocol for establishing what it actually achieves on real ones.
 One entry per page (or per line). `secrets` / `keep` are exact substrings of the text.
 
 ## 3. Run the gate
-    python -m squad2_pii.eval.recall_eval my_cases.json --min-recall 0.995
+    python -m eval.recall_eval my_cases.json --min-recall 0.995
 The report shows recall **and its 95% lower confidence bound** per kind. The gate fails (exit code 1) if any
 kind's lower bound is under the target, or any secret leaks.
 
