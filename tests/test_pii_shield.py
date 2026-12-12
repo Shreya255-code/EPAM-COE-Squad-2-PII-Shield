@@ -576,3 +576,43 @@ class V21Regressions(unittest.TestCase):
         n = pii_shield.residual_pii("x.png", [], [eng("a", "clean words"), eng("b", "Mobile: 9876543210")])
         self.assertEqual(calls, ["a", "b"])
         self.assertGreaterEqual(n, 1)
+
+
+class V22ReviewFlags(unittest.TestCase):
+    def reasons(self, lines):
+        out = pii_shield.shield_document(_doc(lines))
+        return out["pages"][0]["review_reasons"], out
+
+    LONG = ["Discharge Summary of the hospital stay", "Diagnosis: Cataract left eye", "Procedure: Phacoemulsification"]
+
+    def test_two_different_patients_go_to_review(self):
+        r, out = self.reasons(["Patient Name: Sunita Sharma"] + self.LONG + ["Patient Name: Rajesh Patel"])
+        self.assertIn("MULTIPLE_PATIENTS_SUSPECTED", r)
+        self.assertFalse(out["ready_for_extraction"])
+
+    def test_same_patient_twice_is_fine(self):
+        r, _ = self.reasons(["Patient Name: Sunita Sharma"] + self.LONG + ["Patient Name: SUNITA SHARMA"])
+        self.assertNotIn("MULTIPLE_PATIENTS_SUSPECTED", r)
+
+    def test_label_separated_from_value_goes_to_review(self):
+        r, _ = self.reasons(["Patient Name:", "Aadhaar:"] + self.LONG)
+        self.assertIn("LABEL_WITHOUT_VALUE", r)
+
+    def test_normal_next_line_value_is_not_flagged(self):
+        r, _ = self.reasons(["Patient Name", "Sunita Sharma"] + self.LONG)
+        self.assertNotIn("LABEL_WITHOUT_VALUE", r)
+
+    def test_nearly_empty_page_goes_to_review(self):
+        r, _ = self.reasons(["Hi"])
+        self.assertIn("SPARSE_OCR_TEXT", r)
+
+    def test_default_model_prefers_trf_only_when_installed(self):
+        old = os.environ.pop("PII_NER_MODEL", None)
+        try:
+            self.assertIn(ner_layer._model_name(), ("en_core_web_trf", ner_layer.DEFAULT_MODEL))
+            os.environ["PII_NER_MODEL"] = "x_model"
+            self.assertEqual(ner_layer._model_name(), "x_model")
+        finally:
+            os.environ.pop("PII_NER_MODEL", None)
+            if old:
+                os.environ["PII_NER_MODEL"] = old

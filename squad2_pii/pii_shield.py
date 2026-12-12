@@ -32,6 +32,7 @@ DEFAULT_COORDINATE_SYSTEM = {
 }
 GEOMETRY_FIELDS = ("x", "y", "width", "height", "polygon", "bounding_box")
 IMAGE_PAD_PX = 6
+MIN_PAGE_CHARS = 40
 
 
 # ---------------------------------------------------------------------------------------------
@@ -823,6 +824,39 @@ def _coordinate_system(doc: dict) -> dict:
     return cs
 
 
+PATIENT_NAME_LINE = re.compile(
+    r"(?im)^[ \t>*\-]*(?:patient(?:'s)?[ \t]*name|name[ \t]*of[ \t]*(?:the[ \t]*)?patient|pt\.?[ \t]*name)"
+    r"[ \t]*[:\-][ \t]*(.+)$")
+VALUE_LABELS = ("NAME", "ADDRESS", "DOB", "AADHAAR", "PHONE", "MRN")
+
+
+def _patient_clusters(text: str) -> list:
+    """Distinct patient names declared by 'Patient name:' lines (token sets that share no word)."""
+    clusters = []
+    for m in PATIENT_NAME_LINE.finditer(text):
+        val = m.group(1)
+        toks = {t.lower() for t in re.findall(r"[A-Za-z]{3,}", val[:_name_run_length(val) or len(val)])
+                if t.lower() not in NAME_STOP and t.lower() not in ("mrs", "shri", "smt", "master", "baby")}
+        if toks and not any(toks & c for c in clusters):
+            clusters.append(toks)
+    return clusters
+
+
+def _label_without_value(text: str) -> bool:
+    """A value label (Name, Address, Mobile, ...) with nothing after it on the line or on the next
+    non-empty line: the OCR probably separated the value from its label, so it may not be masked."""
+    lines = text.split("\n")
+    for i, ln in enumerate(lines):
+        for kind, rx in LABEL_RES:
+            m = rx.match(ln)
+            if kind in VALUE_LABELS and m and not m.group("val").strip() and ln.strip():
+                nxt = next((x for x in lines[i + 1:] if x.strip()), "")
+                if not nxt or _is_label_line(nxt):
+                    return True
+                break
+    return False
+
+
 def _ambiguous_ids(blocks: list) -> bool:
     """True if block_id or evidence_id is missing or repeated on a page, so a downstream citation could
     point at the wrong region."""
@@ -833,7 +867,8 @@ def _ambiguous_ids(blocks: list) -> bool:
     return False
 
 
-def _review_reasons(strict: bool, ner_active: bool, image_status: str, ambiguous_ids: bool = False) -> list:
+def _review_reasons(strict: bool, ner_active: bool, image_status: str, ambiguous_ids: bool = False,
+                    multi_patient: bool = False, orphan_label: bool = False, sparse: bool = False) -> list:
     """Why a page needs a person to look at it before it can move on (empty list = no review needed)."""
     reasons = []
     if strict:
@@ -844,6 +879,12 @@ def _review_reasons(strict: bool, ner_active: bool, image_status: str, ambiguous
         reasons.append(f"IMAGE_{image_status[len('NOT_RELEASED_'):]}")
     if ambiguous_ids:
         reasons.append("AMBIGUOUS_BLOCK_IDS")
+    if multi_patient:
+        reasons.append("MULTIPLE_PATIENTS_SUSPECTED")
+    if orphan_label:
+        reasons.append("LABEL_WITHOUT_VALUE")
+    if sparse:
+        reasons.append("SPARSE_OCR_TEXT")
     return reasons
 
 
@@ -871,6 +912,9 @@ def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = 
     names = set(known_names)
     for _, _, page, _, base in pages:
         names |= collect_names(page.text, base)
+
+    # More than one distinct 'Patient name:' in a document: name propagation may be wrong, so a person checks.
+    multi_patient = len(_patient_clusters("\n".join(p[2].text for p in pages))) > 1
 
     pages_out, total, ok_texts = [], 0, []
     for pno, pg, page, strict, base in pages:
@@ -902,7 +946,9 @@ def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = 
                 _mask_page_image(doc, pno, pg, page, text_blocks, image_out_dir, verify_ocr, names)
                 if releasable else ("HELD", None, None))
 
-        reasons = _review_reasons(strict, ner_active, image_status, _ambiguous_ids(page.blocks))
+        sparse = len(re.sub(r"\s", "", page.text)) < MIN_PAGE_CHARS      # little text read: the OCR may have missed regions
+        reasons = _review_reasons(strict, ner_active, image_status, _ambiguous_ids(page.blocks),
+                                  multi_patient, _label_without_value(page.text), sparse)
         entry = {"page": pno, "status": status, "hold_reasons": page.hold_reasons,
                  "masked_text": masked, "ocr_confidence_min": page.confidence, "strict_mode": strict,
                  "ner_active": ner_active,

@@ -96,7 +96,18 @@ def _load(model_name: str):
 
 
 def _model_name() -> str:
-    return os.getenv("PII_NER_MODEL", DEFAULT_MODEL)
+    """PII_NER_MODEL if set; otherwise the transformer model when it is installed (more accurate on
+    unlabelled names and places), else the small model."""
+    explicit = os.getenv("PII_NER_MODEL")
+    if explicit:
+        return explicit
+    try:
+        import spacy.util
+        if spacy.util.is_package("en_core_web_trf"):
+            return "en_core_web_trf"
+    except Exception:
+        pass
+    return DEFAULT_MODEL
 
 
 def status() -> dict:

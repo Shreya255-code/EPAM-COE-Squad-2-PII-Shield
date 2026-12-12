@@ -132,13 +132,15 @@ def verifiers():
     if shutil.which("tesseract"):
         engines.append(pii_shield.tesseract_ocr_text)
     if not engines:
-        raise RuntimeError("PII_VERIFY_IMAGES=1 needs the OCR_reader package or the tesseract binary")
+        raise RuntimeError("image verification needs the OCR_reader package or the tesseract binary "
+                           "(or set PII_VERIFY_IMAGES=0 to skip it)")
     return engines
 
 
 def run_squad2(raw_doc, case_number, img_dir):
-    """Set PII_VERIFY_IMAGES=1 to re-OCR every masked image and withhold it if PII is still legible."""
-    verify = verifiers() if os.getenv("PII_VERIFY_IMAGES") == "1" else None
+    """Every masked image is re-read by the available OCR engines and withheld if PII is still legible.
+    Set PII_VERIFY_IMAGES=0 to switch that off (not recommended)."""
+    verify = verifiers() if os.getenv("PII_VERIFY_IMAGES") != "0" else None
     out = pii_shield.shield_document(raw_doc, include_held=False, image_out_dir=img_dir, verify_ocr=verify)
     out["case_id"] = case_number
     return out

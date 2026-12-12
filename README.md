@@ -83,7 +83,7 @@ Never used or copied: `full_raw_audit_text` (contains unmasked PII).
 
 Team 3 should only process documents with `ready_for_extraction: true` and read `masked_text` (and optionally the masked images).
 
-`ready_for_extraction` is **false** while any page needs human review (`needs_human_review: true`, with the reasons in `review_reasons`: `LOW_OCR_CONFIDENCE`, `NER_UNAVAILABLE`, or `IMAGE_<status>` when the masked image was withheld). The masked text is still produced so a reviewer can look at it. After a person approves a document, call `shield_document(..., human_reviewed=True)`; that sets `ready_for_extraction` and records `human_review_approved: true`. `db_runner` does not advance a document, or its case, while review is outstanding.
+`ready_for_extraction` is **false** while any page needs human review (`needs_human_review: true`, with the reasons in `review_reasons`: `LOW_OCR_CONFIDENCE`, `NER_UNAVAILABLE`, `IMAGE_<status>` when the masked image was withheld, `AMBIGUOUS_BLOCK_IDS`, `MULTIPLE_PATIENTS_SUSPECTED`, `LABEL_WITHOUT_VALUE`, `SPARSE_OCR_TEXT`). The masked text is still produced so a reviewer can look at it. After a person approves a document, call `shield_document(..., human_reviewed=True)`; that sets `ready_for_extraction` and records `human_review_approved: true`. `db_runner` does not advance a document, or its case, while review is outstanding.
 
 Placeholders: `[NAME] [ADDRESS] [PIN] [PHONE] [AADHAAR] [MRN] [DOB] [EMAIL] [ABHA_ID] [PAN] [NUMERIC_ID]`.
 
@@ -187,3 +187,11 @@ precision, and send `needs_human_review` pages to a person. The built-in cases a
 | 15 | Incomplete format detection | **Improved**: DOB with month names / ordinals / "born on", spaced PIN, obfuscated e-mail |
 | 16 | Doctor / patient name confusion | **Fixed**: `Dr.` values are kept only under a bare `Name` label |
 | 17-20 | Validation limits (coverage, no proven 100%, handwriting, skew, blur, stamps) | **Open by nature**: see VALIDATION.md. The 20 synthetic documents are a smoke test, not proof; real scans need a labelled recall run |
+
+## Mitigations added in v2.2 (these reduce the limits above; they do not remove them)
+
+- **NER model**: `en_core_web_trf` is used automatically when installed, else `en_core_web_sm` (override with `PII_NER_MODEL`). The model in use is recorded in the output (`ner.model`).
+- **Several patients in one document**: two different `Patient name:` values send the document to review (`MULTIPLE_PATIENTS_SUSPECTED`).
+- **Label / value split by the OCR reading order**: a Name / Address / Mobile / ... label with no value after it, on the line or the next one, sends the page to review (`LABEL_WITHOUT_VALUE`).
+- **Text the OCR may have missed**: a page with almost no text (`SPARSE_OCR_TEXT`) goes to review; `db_runner` now re-reads every masked image by default (`PII_VERIFY_IMAGES=0` switches it off) and fails if no OCR engine is available.
+- **Still true**: validation is on 20 synthetic documents with Tesseract; real-document accuracy needs the `VALIDATION.md` run on labelled real scans through PaddleOCR. Image verification is a check, not a proof.
