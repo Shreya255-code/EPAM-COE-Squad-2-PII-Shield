@@ -1,4 +1,21 @@
+"""
+Squad 2 <-> Supabase connector  (reads PENDING_PII, writes redacted output).
 
+This file does NOT change pii_shield.py. It only:
+  1. READS   claim_documents.raw_ocr_json  (written by Squad 1) + page images from the
+             'processed-previews' bucket,
+  2. CALLS   pii_shield.shield_document()  exactly as Squad 2 wrote it,
+  3. WRITES  claim_documents.redacted_ocr_json / pii_redaction_audit / processing_status,
+             masked PNGs to 'processed-previews/masked/...',
+             claims_cases.sanitized_master_bundle_json / pii_audit_summary / pipeline_stage.
+
+Run (from the squad2_pii/ folder):
+    export SUPABASE_URL="https://xxxx.supabase.co"
+    export SUPABASE_SERVICE_KEY="<service_role key>"
+    python db_runner.py                       # every case at pipeline_stage = PENDING_PII
+    python db_runner.py PA-2026-TEST01        # only these case numbers
+    python db_runner.py --dry-run             # do everything except write to Supabase
+"""
 import os
 import re
 import sys
@@ -138,6 +155,7 @@ def save_case(sb, case_uuid, case_number, outs, dry):
 
 
 def run(sb, case_numbers=None, dry=False):
+    pii_shield.ensure_ner(os.getenv("PII_ALLOW_NO_NER") == "1")   # fail closed without the NER model
     cases = fetch_cases(sb, case_numbers)
     if not cases:
         stages = sb.table("claims_cases").select("case_number, pipeline_stage").execute().data

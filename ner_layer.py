@@ -1,5 +1,26 @@
+"""Named-entity layer for PII Shield.
 
+Rules and labels (pii_shield.py) are precise for structured identifiers and labelled fields, but they
+cannot find a person or place that appears in running text with no label ("... was seen by Sunita at
+her home in Ujjain ..."). This layer adds a statistical NER model for exactly that gap.
 
+Design points
+-------------
+* Optional and fail-soft: if spaCy or the model is missing, ``detect_entities`` returns ``[]`` and
+  ``status()`` reports ``available: False`` so callers can surface it. It never raises on a missing model.
+* Offset-preserving: entities are returned as character offsets into the ORIGINAL text.
+* Line-based: OCR text is one block per line, so the model runs per line and entities never span a newline.
+* OCR-friendly: ALL-CAPS lines (common in Indian hospital forms, and poorly handled by NER models) are
+  also scored on a title-cased copy of the same length.
+* Doctor names are kept (see README, "Masked vs kept"): a PERSON preceded by Dr/Prof is skipped.
+
+Configuration (environment)
+---------------------------
+PII_NER_MODEL      spaCy model name. Default ``en_core_web_sm``. Use ``en_core_web_trf`` in production.
+PII_NER_ALLOWLIST  Comma-separated words that must never be treated as a person or place
+                   (drug names, eponymous diseases) in addition to the built-in list.
+PII_NER_DISABLE    Set to ``1`` to switch the layer off.
+"""
 import os
 import re
 from dataclasses import dataclass

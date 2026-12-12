@@ -1,5 +1,23 @@
+"""Recall / precision harness for PII Shield.
 
+Each case is (text, [secret strings that MUST disappear], [clinical strings that MUST stay]).
+Secrets and keep-strings are matched as exact substrings of the masked output, so the numbers are
+real end-to-end results, not detector internals.
+
+    python -m squad2_pii.eval.recall_eval                 # built-in messy cases
+    python -m squad2_pii.eval.recall_eval my_cases.json   # your own: [{"text":..,"secrets":[..],"keep":[..],"kind":".."}]
+    python -m squad2_pii.eval.recall_eval my_cases.json --min-recall 0.995   # release gate (exit 1 if not met)
+
+The gate uses the one-sided 95% lower confidence bound of recall per kind, not the raw ratio: zero misses
+in 20 examples only proves recall >= 86%. To claim 99.5% you need >= 598 labelled examples of each kind with
+no misses (see VALIDATION.md).
+
+IMPORTANT: the built-in cases are a smoke test written by the developers. They are NOT evidence of
+accuracy on real documents. Build my_cases.json from a labelled sample of real (consented, de-identified)
+OCR output and track recall per entity kind there. Target recall >= 99.5% for identifiers.
+"""
 import json
+import math
 import sys
 from collections import defaultdict
 
@@ -44,6 +62,32 @@ BUILTIN = [
 ]
 
 
+def recall_lower_bound(n: int, hits: int, alpha: float = 0.05) -> float:
+    """One-sided Clopper-Pearson lower bound on recall after ``hits`` of ``n`` secrets were masked."""
+    if n == 0 or hits == 0:
+        return 0.0
+    if hits == n:
+        return alpha ** (1.0 / n)
+
+    def tail(p):                      # P(X >= hits) for X ~ Binomial(n, p), via log-pmf
+        total = 0.0
+        for k in range(hits, n + 1):
+            lp = (math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
+                  + k * math.log(p) + (n - k) * math.log1p(-p))
+            total += math.exp(lp)
+        return total
+    lo, hi = 0.0, 1.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if tail(mid) < alpha else (lo, mid)
+    return lo
+
+
+def examples_needed(target: float, alpha: float = 0.05) -> int:
+    """Labelled examples with zero misses needed to show recall >= target at 1 - alpha confidence."""
+    return math.ceil(math.log(alpha) / math.log(target))
+
+
 def evaluate(cases):
     leaked, over = [], []
     by_kind = defaultdict(lambda: [0, 0])          # kind -> [secrets total, secrets leaked]
@@ -64,16 +108,25 @@ def evaluate(cases):
 
 
 def main(argv):
+    min_recall = None
+    if "--min-recall" in argv:
+        i = argv.index("--min-recall")
+        min_recall = float(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
     cases = json.load(open(argv[0], encoding="utf-8")) if argv else BUILTIN
     by_kind, keep_total, keep_lost, leaked, over = evaluate(cases)
     print(f"NER: {ner_layer.status()}")
-    print(f"{'kind':10} {'secrets':>8} {'leaked':>7} {'recall':>8}")
+    print(f"{'kind':10} {'secrets':>8} {'leaked':>7} {'recall':>8} {'95% lower bound':>16}")
     tot = lk = 0
+    failed = []
     for kind, (n, l) in sorted(by_kind.items()):
         if kind == "KEEP":
             continue
         tot, lk = tot + n, lk + l
-        print(f"{kind:10} {n:8d} {l:7d} {100 * (n - l) / n:7.1f}%")
+        lb = recall_lower_bound(n, n - l)
+        print(f"{kind:10} {n:8d} {l:7d} {100 * (n - l) / n:7.1f}% {100 * lb:15.1f}%")
+        if min_recall is not None and lb < min_recall:
+            failed.append((kind, n, lb))
     if tot:
         print(f"{'ALL':10} {tot:8d} {lk:7d} {100 * (tot - lk) / tot:7.1f}%")
     print(f"clinical text preserved: {keep_total - keep_lost}/{keep_total}")
@@ -81,6 +134,13 @@ def main(argv):
         print(f"  LEAK [{kind}] {s!r} in {m!r}")
     for k, m in over:
         print(f"  OVER-MASKED {k!r} in {m!r}")
+    if min_recall is not None:
+        need = examples_needed(min_recall)
+        for kind, n, lb in failed:
+            print(f"  GATE FAILED [{kind}]: lower bound {100 * lb:.1f}% < {100 * min_recall:.1f}% "
+                  f"(n={n}; need >= {need} examples with no misses)")
+        print("GATE:", "PASSED" if not failed and not leaked else "FAILED")
+        return 1 if failed or leaked else 0
     return 1 if leaked else 0
 
 

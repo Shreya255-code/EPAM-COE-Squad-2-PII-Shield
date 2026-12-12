@@ -1,6 +1,21 @@
+"""PII Shield (Sprint 1, Team 2): masks personal data in Reader OCR JSON, text and page images.
 
+Public API (unchanged): ``mask_text``, ``shield_document``, ``shield``, ``load_inputs``, ``VERSION``.
+
+Detection is layered, strictest evidence first:
+  1. structured identifiers (Aadhaar with Verhoeff check, ABHA, PAN, phone, e-mail, MRN, PIN)
+  2. label rules ("Patient: ...", "DOB: ...", next-line values)
+  3. NER (ner_layer.py) for people and places in running text
+  4. name propagation: every other occurrence of a name found above is masked too
+
+Coordinates: the Reader's Geometry Contract 1.0 fields (evidence_id, x/y/width/height, polygon,
+bounding_box) are carried through unchanged on every page's ``text_blocks`` so the Evidence Viewer can
+anchor citations. Page pixel size is preserved, and ``coordinate_system.reference_image`` is set to
+``masked_page_image``.
+"""
 import glob
 import json
+import math
 import os
 import re
 import sys
@@ -117,6 +132,17 @@ class Hit:
     end: int
     kind: str
     rule: str
+    also: list = field(default_factory=list)    # every (kind, rule) that contributed after a merge
+
+    def kinds(self) -> set:
+        return {k for k, _ in self.also} | {self.kind}
+
+    def rules(self) -> list:
+        return sorted({r for _, r in self.also} | {self.rule})
+
+
+# When several rules cover the same text, the most specific identifier names the placeholder.
+STRUCTURED_KINDS = ("AADHAAR", "ABHA_ID", "PAN", "EMAIL", "PHONE", "MRN", "DOB")
 
 
 def _trim_value(val: str) -> str:
@@ -327,14 +353,33 @@ def propagate_names(text: str, names: set[str]) -> list[Hit]:
     return [Hit(m.start(), m.end(), "NAME", "name_propagation") for m in rx.finditer(text)]
 
 
+def _primary(members: list[Hit]) -> Hit:
+    """Which hit of an overlapping group names the placeholder: a structured identifier (Aadhaar, phone,
+    MRN, ...) beats anything else; otherwise the longest span; ties go to the earlier rule order."""
+    structured = [m for m in members if m.kind in STRUCTURED_KINDS]
+    if structured:
+        return min(structured, key=lambda m: STRUCTURED_KINDS.index(m.kind))
+    return max(members, key=lambda m: m.end - m.start)
+
+
 def merge_hits(hits: list[Hit]) -> list[Hit]:
-    """Resolve overlaps: earliest, longest span wins; overlapping spans are fused."""
-    out: list[Hit] = []
+    """Fuse overlapping spans into one. The fused span covers all of them, is named by ``_primary``, and
+    records every contributing (kind, rule) in ``also`` so no detection is lost from the audit trail."""
+    groups: list[list[Hit]] = []
     for h in sorted(hits, key=lambda h: (h.start, -(h.end - h.start))):
-        if out and h.start < out[-1].end:
-            out[-1].end = max(out[-1].end, h.end)
-            continue
-        out.append(Hit(h.start, h.end, h.kind, h.rule))
+        if groups and h.start < max(m.end for m in groups[-1]):
+            groups[-1].append(h)
+        else:
+            groups.append([h])
+    out = []
+    for g in groups:
+        primary = _primary(g)
+        contributors = []
+        for m in g:
+            for pair in [(m.kind, m.rule)] + list(m.also):
+                if pair not in contributors:
+                    contributors.append(pair)
+        out.append(Hit(min(m.start for m in g), max(m.end for m in g), primary.kind, primary.rule, contributors))
     return out
 
 
@@ -353,8 +398,8 @@ def render(text: str, hits: list[Hit], lo: int = 0, hi: Optional[int] = None) ->
 
 
 def _log_entry(h: Hit) -> dict:
-    return {"type": h.kind, "rule": h.rule, "start": h.start, "end": h.end,
-            "length": h.end - h.start, "placeholder": f"[{h.kind}]"}
+    return {"type": h.kind, "rule": h.rule, "all_types": sorted(h.kinds()), "all_rules": h.rules(),
+            "start": h.start, "end": h.end, "length": h.end - h.start, "placeholder": f"[{h.kind}]"}
 
 
 def mask_text(text: str, strict: bool = False, known_names=()):
@@ -362,6 +407,23 @@ def mask_text(text: str, strict: bool = False, known_names=()):
     base = detect_hits(text, strict)
     hits = merge_hits(base + propagate_names(text, set(known_names) | collect_names(text, base)))
     return render(text, hits), [_log_entry(h) for h in hits]
+
+
+class NERUnavailableError(RuntimeError):
+    """The NER model is not usable, so unlabelled names and places would go unmasked."""
+
+
+def ensure_ner(allow_missing: bool = False) -> dict:
+    """Fail closed: refuse to run without the NER layer unless the caller explicitly accepts the risk
+    (``--allow-no-ner`` / ``PII_ALLOW_NO_NER=1``). Returns the NER status."""
+    status = ner_layer.status()
+    if not status["available"] and not allow_missing:
+        raise NERUnavailableError(
+            f"NER layer unavailable ({status['reason']}). Names and places in running text would NOT be "
+            "masked. Install it: pip install spacy && python -m spacy download en_core_web_sm  "
+            "(or pass --allow-no-ner / set PII_ALLOW_NO_NER=1 to run rules-only, with pages flagged "
+            "for human review).")
+    return status
 
 
 # ---------------------------------------------------------------------------------------------
@@ -451,7 +513,7 @@ def _build_text_blocks(page: PageInput, text: str, hits: list[Hit]):
         entry.update({k: b.get(k) for k in GEOMETRY_FIELDS})
         if bid in span_of:
             lo, hi = span_of[bid]
-            kinds = sorted({h.kind for h in hits if h.start < hi and h.end > lo})
+            kinds = sorted({k for h in hits if h.start < hi and h.end > lo for k in h.kinds()})
             piece = render(text, hits, lo, hi)
             entry.update(released=True, text=piece, redacted=bool(kinds), redaction_types=kinds,
                          masked_text_span=[cursor, cursor + len(piece)])
@@ -496,21 +558,84 @@ def _resolve_image_path(doc: dict, page_num: int, page_dict=None):
     return next((c for c in dict.fromkeys(candidates) if c and os.path.isfile(c)), None)
 
 
-def _pixel_box(bbox, size, pad=IMAGE_PAD_PX):
-    """[[x,y],...] pixel polygon -> padded (x0, y0, x1, y1) clamped to the image, or None."""
-    pts = [(float(p[0]), float(p[1])) for p in (bbox or [])
-           if isinstance(p, (list, tuple)) and len(p) >= 2]
-    if not pts:
+COORD_TOLERANCE = 0.03     # pixel and normalized boxes may differ by 3% of the page before we call it a mismatch
+MIN_BOX_PX = 2             # a text box thinner than this is not real geometry
+
+
+def _finite(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _points(poly):
+    """[[x, y], ...] -> list of float pairs, or None if anything is missing, non-numeric, NaN or infinite."""
+    if not isinstance(poly, (list, tuple)) or len(poly) < 2:
         return None
+    pts = []
+    for p in poly:
+        if not (isinstance(p, (list, tuple)) and len(p) >= 2 and _finite(p[0]) and _finite(p[1])):
+            return None
+        pts.append((float(p[0]), float(p[1])))
+    return pts
+
+
+def _rect(pts):
     xs, ys = zip(*pts)
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _normalized_rect(block: dict):
+    """The block's 0..1 box from its polygon, else from x/y/width/height; None if absent or malformed."""
+    pts = _points(block.get("polygon"))
+    if pts:
+        return _rect(pts)
+    vals = [block.get(k) for k in ("x", "y", "width", "height")]
+    if all(_finite(v) for v in vals):
+        x, y, w, h = vals
+        return x, y, x + w, y + h
+    return None
+
+
+def resolve_block_rect(block: dict, size, pad: int = IMAGE_PAD_PX):
+    """Validated, padded pixel rectangle to paint for one block.
+
+    Returns ``(rect, problem, cross_checked)``. ``problem`` is None or one of MISSING_GEOMETRY,
+    INVALID_GEOMETRY (malformed / zero-area) and COORDINATE_MISMATCH (the pixel box, the 0..1 box and the
+    image do not describe the same frame). ``cross_checked`` is True when pixel and normalized boxes were
+    both present and agreed. A malformed pixel box falls back to the normalized one rather than painting
+    nothing; if neither is usable the image must not be released."""
     w, h = size
-    return (max(0, int(min(xs) - pad)), max(0, int(min(ys) - pad)),
-            min(w, int(max(xs) + pad)), min(h, int(max(ys) + pad)))
+    pts = _points(block.get("bounding_box"))
+    px = _rect(pts) if pts else None
+    nr = _normalized_rect(block)
+    npx = None
+    if nr is not None:
+        if any(v < -COORD_TOLERANCE or v > 1 + COORD_TOLERANCE for v in nr):
+            return None, "COORDINATE_MISMATCH", False      # "normalized" values that are really pixels
+        npx = (nr[0] * w, nr[1] * h, nr[2] * w, nr[3] * h)
+    if px is None and npx is None:
+        had = any(block.get(k) not in (None, [], "") for k in GEOMETRY_FIELDS)
+        return None, ("INVALID_GEOMETRY" if had else "MISSING_GEOMETRY"), False
+
+    tx, ty = COORD_TOLERANCE * w, COORD_TOLERANCE * h
+    cross_checked = px is not None and npx is not None
+    if cross_checked and (abs(px[0] - npx[0]) > tx or abs(px[2] - npx[2]) > tx
+                          or abs(px[1] - npx[1]) > ty or abs(px[3] - npx[3]) > ty):
+        return None, "COORDINATE_MISMATCH", False
+    x0, y0, x1, y1 = px if px is not None else npx
+    if x1 - x0 < MIN_BOX_PX or y1 - y0 < MIN_BOX_PX:
+        return None, "INVALID_GEOMETRY", False
+    if x0 < -tx or y0 < -ty or x1 > w + tx or y1 > h + ty:
+        return None, "COORDINATE_MISMATCH", False           # box lies (partly) outside this image
+    rect = (max(0, int(x0 - pad)), max(0, int(y0 - pad)), min(w, int(x1 + pad)), min(h, int(y1 + pad)))
+    if rect[2] <= rect[0] or rect[3] <= rect[1]:
+        return None, "INVALID_GEOMETRY", False
+    return rect, None, cross_checked
 
 
-def redact_image(image_path: str, boxes: list, out_path: str, expected_size=None, fill=(0, 0, 0)) -> str:
-    """Paint every pixel box black and save. Returns "MASKED" or a reason the image was NOT released.
-    The output has exactly the input's pixel size, so Reader coordinates stay valid."""
+def redact_image(image_path: str, rects: list, out_path: str, expected_size=None, fill=(0, 0, 0)) -> str:
+    """Paint every pixel rectangle ``(x0, y0, x1, y1)`` black and save. Returns "MASKED" or the reason the
+    image was NOT released; it never raises on bad input. The output has exactly the input's pixel size,
+    so Reader coordinates stay valid."""
     if not HAS_PIL:
         return "NOT_RELEASED_NO_PILLOW"
     if not image_path or not os.path.isfile(image_path):
@@ -522,28 +647,34 @@ def redact_image(image_path: str, boxes: list, out_path: str, expected_size=None
             print(f"  [warn] {image_path}: image is {img.size}, Reader reported {tuple(expected_size)}; "
                   "image not released", file=sys.stderr)
             return "NOT_RELEASED_SIZE_MISMATCH"
+        for r in rects:
+            if not (isinstance(r, (list, tuple)) and len(r) == 4 and all(_finite(v) for v in r)
+                    and r[2] > r[0] and r[3] > r[1]):
+                return "NOT_RELEASED_INVALID_GEOMETRY"
         draw = ImageDraw.Draw(img)
-        for box in boxes:
-            draw.rectangle(_pixel_box(box, img.size), fill=fill)
+        for r in rects:
+            draw.rectangle(tuple(r), fill=fill)
         os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
         img.save(out_path)
         return "MASKED"
-    except OSError as exc:
+    except (OSError, ValueError, TypeError, Image.DecompressionBombError) as exc:
         print(f"  [warn] image redaction failed for {image_path}: {exc}", file=sys.stderr)
         return "NOT_RELEASED_ERROR"
 
 
-def _boxes_to_paint(text_blocks: list):
-    """Pixel polygons to black out, or None if any block that must be hidden has no geometry (in which
-    case the image cannot be released safely)."""
-    boxes = []
+def _boxes_to_paint(text_blocks: list, size):
+    """Rectangles to black out for every block that must be hidden. Returns ``(rects, problem, verified)``;
+    a single unusable box means the image cannot be released safely."""
+    rects, verified = [], True
     for b in text_blocks:
         if b["released"] and not b["redacted"]:
             continue
-        if not b.get("bounding_box"):
-            return None
-        boxes.append(b["bounding_box"])
-    return boxes
+        rect, problem, cross = resolve_block_rect(b, size)
+        if problem:
+            return None, problem, False
+        rects.append(rect)
+        verified = verified and cross
+    return rects, None, verified
 
 
 def tesseract_ocr_text(image_path: str) -> str:
@@ -588,22 +719,38 @@ def residual_pii(masked_image_path: str, kept_texts: list, ocr_fn, known_names=(
 
 def _mask_page_image(doc, pno, pg, page: PageInput, text_blocks, image_out_dir, verify_ocr=None,
                      known_names=()):
-    """Returns (status, file_name_or_None). With ``verify_ocr`` the finished image is re-read and is
-    withheld (file deleted) if sensitive text is still legible, e.g. text the OCR never detected."""
+    """Returns ``(status, file_name_or_None, coordinate_check)``. ``coordinate_check`` is VERIFIED when the
+    Reader's reported page size matched the image or every painted box agreed with its 0..1 twin, and
+    BOUNDS_ONLY when boxes could only be checked against the image bounds. With ``verify_ocr`` the finished
+    image is re-read and withheld (file deleted) if sensitive text is still legible."""
     if not page.blocks:
-        return "NOT_RELEASED_NO_GEOMETRY", None
+        return "NOT_RELEASED_NO_GEOMETRY", None, None
+    if not HAS_PIL:
+        return "NOT_RELEASED_NO_PILLOW", None, None
     src_img = _resolve_image_path(doc, pno, pg if isinstance(pg, dict) else None)
     if not src_img:
         print(f"  [warn] no image found for {doc.get('document_id')} page {pno}", file=sys.stderr)
-        return "NO_IMAGE", None
-    boxes = _boxes_to_paint(text_blocks)
-    if boxes is None:
-        return "NOT_RELEASED_MISSING_GEOMETRY", None
+        return "NO_IMAGE", None, None
+    try:
+        with Image.open(src_img) as im:
+            size = im.size
+    except (OSError, Image.DecompressionBombError):
+        return "NOT_RELEASED_ERROR", None, None
+    reported = (page.width_px, page.height_px) if page.width_px and page.height_px else None
+    if reported and tuple(reported) != size:
+        print(f"  [warn] {src_img}: image is {size}, Reader reported {tuple(reported)}; image not released",
+              file=sys.stderr)
+        return "NOT_RELEASED_SIZE_MISMATCH", None, None
+    rects, problem, verified = _boxes_to_paint(text_blocks, size)
+    if problem:
+        print(f"  [warn] {doc.get('document_id')} page {pno}: {problem}; image not released", file=sys.stderr)
+        return f"NOT_RELEASED_{problem}", None, None
+    check = "VERIFIED" if (reported or verified) else "BOUNDS_ONLY"
+
     doc_id = _first(doc, ["document_id", "doc_id", "id"], "unknown")
     name = f"{doc_id}_p{pno}_masked.png"
-    expected = (page.width_px, page.height_px) if page.width_px and page.height_px else None
     out_path = os.path.join(image_out_dir, name)
-    status = redact_image(src_img, boxes, out_path, expected)
+    status = redact_image(src_img, rects, out_path)
     if status == "MASKED" and verify_ocr is not None:
         kept = [b["text"] for b in text_blocks if b["released"] and not b["redacted"]]
         try:
@@ -613,8 +760,8 @@ def _mask_page_image(doc, pno, pg, page: PageInput, text_blocks, image_out_dir, 
             leftover = -1
         if leftover != 0:
             os.remove(out_path)
-            return ("NOT_RELEASED_VERIFY_ERROR" if leftover < 0 else "NOT_RELEASED_RESIDUAL_PII"), None
-    return status, (name if status == "MASKED" else None)
+            return ("NOT_RELEASED_VERIFY_ERROR" if leftover < 0 else "NOT_RELEASED_RESIDUAL_PII"), None, check
+    return status, (name if status == "MASKED" else None), check
 
 
 # ---------------------------------------------------------------------------------------------
@@ -633,6 +780,7 @@ def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = 
         pages_in = [{"text": _first(doc, ["text", "ocr_text", "content"], "")}]
     doc_conf = _first(doc, ["confidence", "avg_confidence", "ocr_confidence"])
 
+    ner_active = ner_layer.status()["available"]
     pages = []
     for i, pg in enumerate(pages_in, 1):
         page = _read_page(pg, doc_conf, doc.get("document_status"))
@@ -668,18 +816,21 @@ def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = 
         if not releasable:
             masked, text_blocks = "", []
 
-        image_status, image_name = "NOT_REQUESTED", None
+        image_status, image_name, coord_check = "NOT_REQUESTED", None, None
         if image_out_dir is not None:
-            image_status, image_name = (_mask_page_image(doc, pno, pg, page, text_blocks, image_out_dir, verify_ocr, names)
-                                        if releasable else ("HELD", None))
+            image_status, image_name, coord_check = (
+                _mask_page_image(doc, pno, pg, page, text_blocks, image_out_dir, verify_ocr, names)
+                if releasable else ("HELD", None, None))
 
         entry = {"page": pno, "status": status, "hold_reasons": page.hold_reasons,
                  "masked_text": masked, "ocr_confidence_min": page.confidence, "strict_mode": strict,
-                 "needs_human_review": strict or image_status.startswith("NOT_RELEASED"),
+                 "ner_active": ner_active,
+                 "needs_human_review": strict or not ner_active or image_status.startswith("NOT_RELEASED"),
                  "redaction_log": log,
                  "image_width_px": page.width_px, "image_height_px": page.height_px,
                  "text_blocks": text_blocks,
-                 "image_status": image_status, "masked_image_path": image_name}
+                 "image_status": image_status, "coordinate_check": coord_check,
+                 "masked_image_path": image_name}
         if image_name:
             entry["masked_image_dir"] = os.path.abspath(image_out_dir)
         pages_out.append(entry)
@@ -747,13 +898,17 @@ def _parse_cli(raw):
     args = [a for a in raw if not a.startswith("--")]
     if len(args) < 2:
         sys.exit("usage: python pii_shield.py <reader_json_or_dir> [<more>...] <masked_output.json>\n"
-                 "       [--include-held] [--images [output_dir]] [--verify-images]")
+                 "       [--include-held] [--images [output_dir]] [--verify-images] [--allow-no-ner]")
     return args[:-1], args[-1], include_held, image_out_dir
 
 
 def main(argv):
     inputs, out_json, include_held, image_out_dir = _parse_cli(argv)
     verify_ocr = tesseract_ocr_text if "--verify-images" in argv else None
+    try:
+        ner = ensure_ner("--allow-no-ner" in argv)
+    except NERUnavailableError as exc:
+        sys.exit(f"[error] {exc}")
     if image_out_dir == "":
         image_out_dir = os.path.splitext(os.path.abspath(out_json))[0] + "_images"
     if image_out_dir is not None:
@@ -763,7 +918,6 @@ def main(argv):
         else:
             os.makedirs(image_out_dir, exist_ok=True)
 
-    ner = ner_layer.status()
     if not ner["available"]:
         print(f"[warn] NER layer inactive ({ner['reason']}); only rules and labels are used. "
               "pip install spacy && python -m spacy download en_core_web_sm", file=sys.stderr)

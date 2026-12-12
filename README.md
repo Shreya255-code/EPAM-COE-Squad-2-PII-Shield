@@ -124,6 +124,16 @@ PaddleOCR engine. Image statuses: `MASKED`, `NOT_RELEASED_*` (`RESIDUAL_PII`, `S
 label-less street-address line (several commas plus road/nagar/colony...) is masked as an address.
 Hospital letterhead addresses and phone numbers above the first patient identifier stay visible.
 
+## Failure modes and how each is handled
+
+| Risk | Behaviour |
+|---|---|
+| Several rules hit the same text | Spans are fused; a structured identifier (Aadhaar, phone, MRN...) names the placeholder, else the longest span. The log keeps `all_types` / `all_rules`, and each block's `redaction_types` lists every contributing type. |
+| NER model missing | **Fails closed.** The CLI exits and `db_runner` raises unless `--allow-no-ner` / `PII_ALLOW_NO_NER=1`. If allowed, every page gets `ner_active: false` and `needs_human_review: true`. |
+| Malformed OCR geometry | `None`, empty, non-numeric, NaN/inf or zero-area boxes never crash. A bad pixel box falls back to the 0..1 box; if neither is usable the image is withheld (`NOT_RELEASED_INVALID_GEOMETRY` / `_MISSING_GEOMETRY`). |
+| Coordinate frame mismatch | Image size must equal the Reader's reported size; the pixel box and the 0..1 box must agree within 3% of the page; boxes must lie inside the image. Otherwise `NOT_RELEASED_COORDINATE_MISMATCH` / `_SIZE_MISMATCH`. `coordinate_check` is `VERIFIED` or `BOUNDS_ONLY` (single frame, size not reported). |
+| Not yet validated on real data | See `VALIDATION.md`: labelled real set, per-kind 95% lower bound, `--min-recall` release gate. |
+
 ## Accuracy
 
 No detector can guarantee 100%. Measure it: `python -m squad2_pii.eval.recall_eval your_cases.json`

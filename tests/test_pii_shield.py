@@ -115,7 +115,9 @@ class HeldAndBlocked(unittest.TestCase):
         self.assertTrue(b["bounding_box"])
 
 
-class ImageMasking(unittest.TestCase):
+class _ImageRunner:
+    """Shared helper: write a blank page image, point the Reader JSON at it and run the shield."""
+
     def _run(self, doc, image_size=(W, H)):
         tmp = tempfile.mkdtemp()
         src = os.path.join(tmp, "DOC-101_p1_clean.png")
@@ -126,6 +128,8 @@ class ImageMasking(unittest.TestCase):
         out = pii_shield.shield_document(doc, image_out_dir=out_dir)
         return out["pages"][0], out_dir
 
+
+class ImageMasking(_ImageRunner, unittest.TestCase):
     def test_masked_image_same_size_and_painted(self):
         page, out_dir = self._run(_doc(LINES))
         self.assertEqual(page["image_status"], "MASKED")
@@ -148,10 +152,136 @@ class ImageMasking(unittest.TestCase):
 
     def test_missing_geometry_on_pii_block_is_not_released(self):
         doc = _doc(LINES)
-        doc["pages"][0]["text_blocks"][1]["bounding_box"] = None
+        blk = doc["pages"][0]["text_blocks"][1]
+        for f in pii_shield.GEOMETRY_FIELDS:
+            blk[f] = None
         page, out_dir = self._run(doc)
         self.assertEqual(page["image_status"], "NOT_RELEASED_MISSING_GEOMETRY")
         self.assertEqual(os.listdir(out_dir), [])
+
+
+class MalformedGeometry(_ImageRunner, unittest.TestCase):
+    """Bad OCR geometry must never crash and never release a half-masked image."""
+
+    def _page_with(self, **changes):
+        doc = _doc(LINES)
+        doc["pages"][0]["text_blocks"][1].update(changes)
+        return self._run(doc)
+
+    def test_garbage_pixel_boxes_never_crash_or_release(self):
+        bad_everything = dict(polygon=None, x=None, y=None, width=None, height=None)
+        for bb in (None, [], [["a", "b"], ["c", "d"]], [[float("nan"), 1], [2, 2]], "oops", [[1, 2]]):
+            page, out_dir = self._page_with(bounding_box=bb, **bad_everything)
+            self.assertTrue(page["image_status"].startswith("NOT_RELEASED"), (bb, page["image_status"]))
+            self.assertEqual(os.listdir(out_dir), [], bb)
+
+    def test_zero_area_box_is_invalid(self):
+        page, out_dir = self._page_with(bounding_box=[[100, 200], [100, 200]], polygon=None, x=None, y=None,
+                                        width=None, height=None)
+        self.assertEqual(page["image_status"], "NOT_RELEASED_INVALID_GEOMETRY")
+        self.assertEqual(os.listdir(out_dir), [])
+
+    def test_malformed_pixel_box_falls_back_to_normalized_box(self):
+        page, out_dir = self._page_with(bounding_box=[["a", "b"]])
+        self.assertEqual(page["image_status"], "MASKED")
+        img = Image.open(os.path.join(out_dir, page["masked_image_path"]))
+        self.assertEqual(img.getpixel((400, 60 + 60 + 20)), (0, 0, 0))
+
+    def test_inverted_corners_still_paint_the_right_place(self):
+        page, out_dir = self._page_with(bounding_box=[[800, 160], [100, 160], [100, 120], [800, 120]])
+        self.assertEqual(page["image_status"], "MASKED")
+        img = Image.open(os.path.join(out_dir, page["masked_image_path"]))
+        self.assertEqual(img.getpixel((400, 140)), (0, 0, 0))
+
+
+class CoordinateFrames(_ImageRunner, unittest.TestCase):
+    def test_pixel_box_outside_the_image_is_a_mismatch(self):
+        doc = _doc(LINES)
+        doc["pages"][0]["text_blocks"][1].update(bounding_box=[[5000, 5000], [6000, 5050]], polygon=None,
+                                                 x=None, y=None, width=None, height=None)
+        page, out_dir = self._run(doc)
+        self.assertEqual(page["image_status"], "NOT_RELEASED_COORDINATE_MISMATCH")
+        self.assertEqual(os.listdir(out_dir), [])
+
+    def test_pixel_and_normalized_boxes_that_disagree_are_a_mismatch(self):
+        doc = _doc(LINES)
+        doc["pages"][0]["text_blocks"][1]["bounding_box"] = [[100, 900], [800, 900], [800, 940], [100, 940]]
+        page, out_dir = self._run(doc)
+        self.assertEqual(page["image_status"], "NOT_RELEASED_COORDINATE_MISMATCH")
+        self.assertEqual(os.listdir(out_dir), [])
+
+    def test_pixels_mislabelled_as_normalized_are_a_mismatch(self):
+        doc = _doc(LINES)
+        doc["pages"][0]["text_blocks"][1].update(x=100, y=120, width=700, height=40, polygon=None)
+        page, _ = self._run(doc)
+        self.assertEqual(page["image_status"], "NOT_RELEASED_COORDINATE_MISMATCH")
+
+    def test_unreported_page_size_is_checked_by_cross_check(self):
+        doc = _doc(LINES)
+        doc["pages"][0].pop("image_width_px")
+        page, _ = self._run(doc)
+        self.assertEqual((page["image_status"], page["coordinate_check"]), ("MASKED", "VERIFIED"))
+
+    def test_unreported_size_and_single_frame_is_flagged_bounds_only(self):
+        doc = _doc(LINES)
+        doc["pages"][0].pop("image_width_px")
+        for b in doc["pages"][0]["text_blocks"]:
+            b.update(polygon=None, x=None, y=None, width=None, height=None)
+        page, _ = self._run(doc)
+        self.assertEqual((page["image_status"], page["coordinate_check"]), ("MASKED", "BOUNDS_ONLY"))
+
+
+class OverlappingDetections(unittest.TestCase):
+    def test_every_contributing_rule_is_kept_in_the_log(self):
+        _, log = pii_shield.mask_text("Mobile: 9876543210")
+        self.assertEqual(len(log), 1)
+        self.assertEqual(log[0]["type"], "PHONE")
+        self.assertIn("indian_mobile", log[0]["all_rules"])
+        self.assertIn("label_phone", log[0]["all_rules"])
+        self.assertIn("NUMERIC_ID", log[0]["all_types"])
+
+    def test_structured_identifier_names_the_placeholder_over_generic_ones(self):
+        m, log = pii_shield.mask_text("Aadhaar: 2345 6789 0123")
+        self.assertEqual(m, "Aadhaar: [AADHAAR]")
+        self.assertEqual(log[0]["type"], "AADHAAR")
+
+    def test_adjacent_name_and_address_hits_fuse_without_losing_either_type(self):
+        hits = pii_shield.merge_hits([pii_shield.Hit(0, 10, "NAME", "ner_person"),
+                                      pii_shield.Hit(5, 30, "ADDRESS", "address_street_pattern")])
+        self.assertEqual((hits[0].start, hits[0].end), (0, 30))
+        self.assertEqual(hits[0].kinds(), {"NAME", "ADDRESS"})
+
+    def test_block_redaction_types_include_every_contributing_type(self):
+        page = pii_shield.shield_document(_doc(LINES))["pages"][0]
+        phone_block = page["text_blocks"][4]
+        self.assertIn("PHONE", phone_block["redaction_types"])
+        self.assertIn("NUMERIC_ID", phone_block["redaction_types"])
+
+
+class MissingNERModel(unittest.TestCase):
+    def setUp(self):
+        os.environ["PII_NER_DISABLE"] = "1"
+
+    def tearDown(self):
+        os.environ.pop("PII_NER_DISABLE", None)
+
+    def test_ensure_ner_fails_closed(self):
+        with self.assertRaises(pii_shield.NERUnavailableError):
+            pii_shield.ensure_ner()
+
+    def test_ensure_ner_can_be_explicitly_allowed(self):
+        self.assertFalse(pii_shield.ensure_ner(allow_missing=True)["available"])
+
+    def test_pages_are_flagged_for_review_when_ner_is_off(self):
+        out = pii_shield.shield_document(_doc(LINES))
+        self.assertFalse(out["ner"]["available"])
+        self.assertFalse(out["pages"][0]["ner_active"])
+        self.assertTrue(out["pages"][0]["needs_human_review"])
+
+    def test_cli_refuses_to_run_without_ner(self):
+        with self.assertRaises(SystemExit) as ctx:
+            pii_shield.main(["in.json", "out.json"])
+        self.assertIn("NER layer unavailable", str(ctx.exception))
 
 
 class ResidualVerification(unittest.TestCase):
