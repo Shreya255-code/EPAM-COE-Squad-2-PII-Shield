@@ -501,3 +501,78 @@ class DbRunnerSetup(unittest.TestCase):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "requirements.txt")) as fh:
             self.assertIn("python-dotenv", fh.read())
+
+
+class V21Regressions(unittest.TestCase):
+    """Fixes for over-redaction, letterhead leaks, ambiguous ids and date / pin / e-mail formats."""
+
+    def m(self, text):
+        return pii_shield.mask_text(text)[0]
+
+    def test_propagation_spares_doctor_and_common_words(self):
+        out = self.m("Patient Name: Sunita Kumar\nDr. Anil Kumar reviewed\nSunita is stable")
+        self.assertIn("Dr. Anil Kumar reviewed", out)
+        self.assertTrue(out.endswith("[NAME] is stable"))
+
+    def test_propagation_is_case_sensitive_for_words(self):
+        out = self.m("Patient Name: Rose Devi\nrose water advised; ROSE DEVI discharged")
+        self.assertTrue(out.split("\n")[1].startswith("rose water advised;"))
+        self.assertIn("[NAME] discharged", out)
+
+    def test_doctor_prefixed_patient_name_is_masked_under_patient_label(self):
+        self.assertEqual(self.m("Patient Name: Dr. Sunita Sharma"), "Patient Name: [NAME]")
+        self.assertEqual(self.m("Patient Name\nDr. Sunita Sharma"), "Patient Name\n[NAME]")
+        self.assertIn("Dr. Anil Rao", self.m("Name: Dr. Anil Rao"))
+
+    def test_letterhead_exemption_does_not_cover_personal_contacts(self):
+        out = self.m("City Hospital\nMobile: 9876543210\nravi@gmail.com\nName: Ravi Verma\nAadhaar: 2345 6789 0123")
+        self.assertNotIn("9876543210", out)
+        self.assertNotIn("ravi@gmail.com", out)
+
+    def test_admin_numbers_are_kept(self):
+        out = self.m("Patient: Ravi Verma\nReg. No: 1234567890\nSample ID 9876543211234\nClaim No 2345678901")
+        for v in ("1234567890", "9876543211234", "2345678901"):
+            self.assertIn(v, out)
+
+    def test_duplicate_and_missing_block_ids_use_position_and_flag_review(self):
+        blocks = [{"block_id": "b1", "evidence_id": "e1", "downstream_value": "Patient Name: Ravi Verma",
+                   "x": 0, "y": 0, "width": .1, "height": .1},
+                  {"block_id": "b1", "evidence_id": "e1", "downstream_value": "Diagnosis: Cataract",
+                   "x": 0, "y": .2, "width": .1, "height": .1},
+                  {"block_id": None, "evidence_id": None, "downstream_value": "Mobile 9876543210",
+                   "x": 0, "y": .4, "width": .1, "height": .1}]
+        out = pii_shield.shield_document({"document_id": "d", "pages": [{"page_number": 1, "text_blocks": blocks}]})
+        pg = out["pages"][0]
+        self.assertEqual([b["text"] for b in pg["text_blocks"]],
+                         ["Patient Name: [NAME]", "Diagnosis: Cataract", "Mobile [PHONE]"])
+        self.assertIn("AMBIGUOUS_BLOCK_IDS", pg["review_reasons"])
+        self.assertFalse(out["ready_for_extraction"])
+
+    def test_date_of_birth_formats(self):
+        for t in ("DOB: 14 Mar 1962", "DOB: 14th March 1962", "DOB: 14/03/1962", "He was born on 14/03/1962."):
+            out = self.m(t)
+            self.assertIn("[DOB]", out, t)
+            self.assertNotRegex(out, r"1962|Mar\b|March", t)
+
+    def test_spaced_pin_and_obfuscated_email(self):
+        self.assertNotIn("462 011", self.m("Address: X Road, Bhopal PIN 462 011"))
+        out = self.m("ravi (at) gmail.com and ravi.kumar @ gmail.com")
+        self.assertNotIn("gmail", out)
+
+    def test_age_and_sex_survive_new_rules(self):
+        self.assertIn("Age: 62 Years Sex: Female", self.m("Aadhar No: 2345 6789 0123\nAge: 62 Years Sex: Female"))
+
+    def test_label_words_are_not_names(self):
+        if NER_OK:
+            self.assertEqual(self.m("Aadhar No: 2345 6789 0123"), "Aadhar No: [AADHAAR]")
+
+    def test_residual_check_consults_every_engine(self):
+        calls = []
+        def eng(tag, text):
+            def f(path):
+                calls.append(tag)
+                return text
+            return f
+        n = pii_shield.residual_pii("x.png", [], [eng("a", "clean words"), eng("b", "Mobile: 9876543210")])
+        self.assertEqual(calls, ["a", "b"])
+        self.assertGreaterEqual(n, 1)

@@ -90,7 +90,7 @@ Placeholders: `[NAME] [ADDRESS] [PIN] [PHONE] [AADHAAR] [MRN] [DOB] [EMAIL] [ABH
 ## Masked vs kept
 
 - **Masked**: patient/relative name, patient address and PIN, patient mobile/phone, Aadhaar, ABHA, MRN/UHID, DOB, email, PAN.
-- **Kept**: diagnosis, procedure, dates, lab values and ranges, ICD/package codes, age/sex, referring doctor name and registration numbers. Hospital/lab letterhead contacts (first lines above the first patient identifier) stay visible on both text and image.
+- **Kept**: diagnosis, procedure, dates, lab values and ranges, ICD/package codes, age/sex, referring doctor name, and administrative numbers that follow a label such as Reg. No, Sample, Claim, Package, Lab, Bill, Invoice, Accession or Report (these are not patient identifiers). Hospital/lab letterhead *organisation* contacts (landline numbers, non-free-mail e-mail, place names, PINs in the first lines above the first patient identifier) stay visible. A labelled value (`Mobile: ...`), a mobile number or a free-mail address is always masked, even in the header.
 
 ## Safety behaviour
 
@@ -165,3 +165,25 @@ Hospital letterhead addresses and phone numbers above the first patient identifi
 No detector can guarantee 100%. Measure it: `python -m eval.recall_eval your_cases.json`
 (labelled real, de-identified OCR text). Target >= 99.5% recall per identifier type, tune for recall over
 precision, and send `needs_human_review` pages to a person. The built-in cases are a smoke test only.
+
+## Status of the known issues (v2.1)
+
+| # | Issue | Status |
+|---|---|---|
+| 1 | Name propagation over-redacts | **Fixed**: only Title/UPPER-case tokens, never common/clinical words, never after `Dr.` |
+| 2 | Strict numeric over-redaction | **Fixed**: numbers after Reg/Sample/Claim/Package/Lab/Bill/... labels are kept |
+| 3 | Letterhead exemption leaks | **Fixed**: labelled values, mobiles, free-mail and confusable digit strings are never exempt |
+| 4 | Depends on OCR text | **Limit**: text the OCR never read cannot be detected; `--verify-images` re-reads the output as a safety net |
+| 5 | Depends on bounding boxes | **Handled, fails closed**: bad / missing / mismatching geometry withholds the image |
+| 6 | OCR verification is one engine | **Improved**: `verify_ocr` accepts several engines; any one reading PII fails the image. Still not proof |
+| 7 | `db_runner` needs the parent project | **Fixed**: works without `OCR_reader` (falls back to Tesseract, clear error if none) |
+| 8 | Relative import | **Fixed**: works as package and as script |
+| 9 | Environment dependency | **Handled**: `.env` search, `.env.example`, clear errors |
+| 10 | Incomplete standalone deps | **Fixed**: `requirements.txt` + `requirements-dev.txt`; spaCy model is a separate download |
+| 11 | Multiple-patient ambiguity | **Limit**: one document is assumed to be one patient; names in other documents of the case are not shared |
+| 12 | OCR text-order dependence | **Limit**: next-line label values depend on reading order; ambiguous cases fall to review |
+| 13 | Missing / duplicate block IDs | **Fixed**: blocks are matched by position, `block_index` added, page flagged `AMBIGUOUS_BLOCK_IDS` |
+| 14 | Coordinates after resize | **Handled**: normalized coordinates are cross-checked against pixel boxes; mismatch withholds the image |
+| 15 | Incomplete format detection | **Improved**: DOB with month names / ordinals / "born on", spaced PIN, obfuscated e-mail |
+| 16 | Doctor / patient name confusion | **Fixed**: `Dr.` values are kept only under a bare `Name` label |
+| 17-20 | Validation limits (coverage, no proven 100%, handwriting, skew, blur, stamps) | **Open by nature**: see VALIDATION.md. The 20 synthetic documents are a smoke test, not proof; real scans need a labelled recall run |

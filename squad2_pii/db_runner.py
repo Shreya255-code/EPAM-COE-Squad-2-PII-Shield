@@ -21,6 +21,7 @@ A document that needs human review is NOT advanced: it stays at PENDING_PII and 
 """
 import os
 import re
+import shutil
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -118,9 +119,26 @@ def reader_ocr_text(image_path):
     return "\n".join(texts)
 
 
+def verifiers():
+    """OCR engines for the optional image check: the Reader's PaddleOCR when the OCR_reader package is
+    importable, and Tesseract when its binary is on PATH. Several engines are all consulted, so a region
+    one engine cannot read but another can still fails the image. Raises if none is available."""
+    engines = []
+    try:
+        import OCR_reader.ocr_pipeline  # noqa: F401
+        engines.append(reader_ocr_text)
+    except ImportError:
+        pass
+    if shutil.which("tesseract"):
+        engines.append(pii_shield.tesseract_ocr_text)
+    if not engines:
+        raise RuntimeError("PII_VERIFY_IMAGES=1 needs the OCR_reader package or the tesseract binary")
+    return engines
+
+
 def run_squad2(raw_doc, case_number, img_dir):
     """Set PII_VERIFY_IMAGES=1 to re-OCR every masked image and withhold it if PII is still legible."""
-    verify = reader_ocr_text if os.getenv("PII_VERIFY_IMAGES") == "1" else None
+    verify = verifiers() if os.getenv("PII_VERIFY_IMAGES") == "1" else None
     out = pii_shield.shield_document(raw_doc, include_held=False, image_out_dir=img_dir, verify_ocr=verify)
     out["case_id"] = case_number
     return out

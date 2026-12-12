@@ -46,6 +46,8 @@ _BUILTIN_ALLOWLIST = frozenset({
     "ophthalmologist", "orthopaedic", "orthopedic", "cardiologist", "neurologist", "physiotherapist",
     "iol", "lasik", "homide", "omega", "tab", "cap", "inj", "tds", "bd", "mri", "ct", "ecg", "eeg",
     "left", "right", "upper", "lower", "lumbar", "cervical", "thoracic",
+    "aadhar", "aadhaar", "adhar", "uid", "uidai", "pan", "mrn", "uhid", "abha", "dob", "mobile", "phone",
+    "no", "number", "email", "mail", "id", "card", "contact", "tel", "fax", "web", "website",
 })
 
 # Gazetteer: Indian states / UTs and major cities. The small NER model misses many of these in
@@ -151,6 +153,11 @@ _COMMON_WORDS = frozenset({
     "father", "brother", "sister", "relative", "attendant", "by", "who", "which", "this", "that",
     "stable", "normal", "mild", "moderate", "severe", "acute", "chronic",
 })
+
+
+def common_words() -> frozenset:
+    """Lower-case words that are never treated as a person's name (used to stop name propagation)."""
+    return _COMMON_WORDS | _allowlist()
 
 
 def _sentence_like(line: str) -> str:

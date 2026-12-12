@@ -34,7 +34,7 @@ except ImportError:
     HAS_PIL = False
 
 LOW_CONF = 0.60
-VERSION = "2.0"
+VERSION = "2.1"
 SCHEMA_VERSION = "1.0"
 MASKED_REFERENCE_IMAGE = "masked_page_image"
 DEFAULT_COORDINATE_SYSTEM = {
@@ -76,6 +76,15 @@ EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 PAN = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
 MRN = re.compile(r"(?i)\b(?:MRN|UHID)[\s\-:#]*\d+\b")
 PIN = re.compile(r"(?<!\d)[1-9]\d{5}(?!\d)")
+PIN_SPACED = re.compile(r"(?<!\d)[1-9]\d{2}[ \t]\d{3}(?!\d)")
+EMAIL_OBFUSCATED = re.compile(
+    r"(?i)[A-Za-z0-9._%+\-]+[ \t]*(?:@|[\(\[]at[\)\]])[ \t]*[A-Za-z0-9\-]+"
+    r"(?:[ \t]*(?:\.|[\(\[]dot[\)\]])[ \t]*[A-Za-z0-9\-]+)+")
+# Dates of birth as people write them: 14/03/1962, 14 Mar 1962, 14th March 1962, March 14, 1962, 1962-03-14
+DOB_BODY = (r"\d{1,2}(?:st|nd|rd|th)?[\s\-/.,]*(?:[A-Za-z]{3,9}\.?|\d{1,2})[\s\-/.,]*\d{2,4}"
+            r"|[A-Za-z]{3,9}\.?[ \t]+\d{1,2}(?:st|nd|rd|th)?,?[ \t]+\d{2,4}|\d{4}[\-/.]\d{1,2}[\-/.]\d{1,2}")
+DOB_VALUE = re.compile(DOB_BODY, re.I)
+BORN_ON = re.compile(rf"(?i)\bborn[ \t]+(?:on[ \t]+)?({DOB_BODY})")
 PIN_CONTEXT = re.compile(
     r"(?i)\b(?:address|pin(?:code)?|dist(?:rict)?|road|nagar|colony|village|marg|vihar|mp|m\.p|bhopal)\b")
 CONFUSABLE = str.maketrans("OoIlSB", "001158")
@@ -91,6 +100,12 @@ DEMOGRAPHIC_WORDS = {"male", "female", "yrs", "yr", "years", "year", "old", "y",
 DEMOGRAPHIC_LINE = re.compile(
     r"(?i)^\W*(?:\d{1,3}\s*(?:years?|yrs?|y)?\s*[/,]?\s*)?(?:male|female|other|m|f)?\W*(?:years?|yrs?)?\W*$")
 KEEP_PREFIX = re.compile(r"(?i)^\s*(dr|doctor|prof)\b")
+# Free-mail addresses are personal even when printed in a letterhead; only organisation domains are exempt.
+FREE_MAIL = re.compile(r"(?i)gmail|googlemail|yahoo|ymail|hotmail|outlook|live\.|rediffmail|icloud|proton|aol")
+# A number directly after one of these labels is an administrative / clinical reference, not a person's ID.
+ADMIN_LABEL = re.compile(
+    r"(?i)\b(?:reg(?:istration|n)?|licen[sc]e|sample|specimen|claim|package|pkg|lab|bill|invoice|accession|"
+    r"report|barcode|order|receipt|batch|tracking|case|nmc|mci)\b[\s.\-]*(?:no|number|id|#|code)?\.?[\s:#\-]*$")
 
 # ---------------------------------------------------------------------------------------------
 # Label rules
@@ -184,6 +199,17 @@ def _line_starts(lines):
     return starts
 
 
+def _keeps_doctor(kind: str, label: str) -> bool:
+    """A value starting 'Dr.' is the doctor's, and stays, only under a bare 'Name' label. Under 'Patient
+    name' or a relative label it is the patient's (or a relative's) name and is masked."""
+    return kind != "NAME" or re.sub(r"[\s.:]+$", "", label.lower()) == "name"
+
+
+def _admin_numeric(text: str, start: int) -> bool:
+    ls = text.rfind("\n", 0, start) + 1
+    return bool(ADMIN_LABEL.search(text[max(ls, start - 30):start]))
+
+
 def _label_hits(text: str) -> list[Hit]:
     hits, lines = [], text.split("\n")
     starts = _line_starts(lines)
@@ -202,13 +228,13 @@ def _label_hits(text: str) -> list[Hit]:
                 if not (has_colon or explicit_field
                         or (numeric_field and re.match(r"[\dA-Za-z+]", val) and re.search(r"\d", val))):
                     continue
-                if KEEP_PREFIX.match(val):
+                if KEEP_PREFIX.match(val) and _keeps_doctor(kind, m.group("lab")):
                     break
                 vs = starts[i] + m.start("val")
                 val = _trim_value(val)
                 ve = vs + len(val.rstrip())
                 if numeric_field:
-                    run = NUMERIC_RUN.match(val)
+                    run = (DOB_VALUE.match(val) if kind == "DOB" else None) or NUMERIC_RUN.match(val)
                     if run:
                         ve = vs + run.end()
                 elif kind == "NAME":
@@ -225,7 +251,7 @@ def _label_hits(text: str) -> list[Hit]:
                 if not nxt.strip():
                     j += 1
                     continue
-                if _is_label_line(nxt) or KEEP_PREFIX.match(nxt):
+                if _is_label_line(nxt) or (KEEP_PREFIX.match(nxt) and _keeps_doctor(kind, m.group("lab"))):
                     break
                 if DEMOGRAPHIC_LINE.match(nxt):      # age / sex value cell: keep it, look at the next line
                     j += 1
@@ -258,9 +284,15 @@ def _pattern_hits(text: str, strict: bool) -> list[Hit]:
         norm = raw.translate(CONFUSABLE).replace(" ", "").replace("-", "")
         if (sum(c.isdigit() for c in raw) >= 6 and norm.isdigit()
                 and len(norm) in (10, 12, 14) and norm[0] in "23456789"):
-            hits.append(Hit(m.start(), m.end(), "NUMERIC_ID", "ocr_confusable_digits"))
+            if not _admin_numeric(text, m.start()):
+                hits.append(Hit(m.start(), m.end(), "NUMERIC_ID", "ocr_confusable_digits"))
     for m in EMAIL.finditer(text):
         hits.append(Hit(m.start(), m.end(), "EMAIL", "email"))
+    for m in EMAIL_OBFUSCATED.finditer(text):
+        if re.search(r"[A-Za-z]{2,}$", m.group()):
+            hits.append(Hit(m.start(), m.end(), "EMAIL", "email_obfuscated"))
+    for m in BORN_ON.finditer(text):
+        hits.append(Hit(m.start(1), m.end(1), "DOB", "born_on"))
     for m in PAN.finditer(text):
         hits.append(Hit(m.start(), m.end(), "PAN", "pan"))
     for m in MRN.finditer(text):
@@ -273,12 +305,12 @@ def _pattern_hits(text: str, strict: bool) -> list[Hit]:
             end = m.start(1) + w.end()
         if end > m.start(1):
             hits.append(Hit(m.start(1), end, "NAME", "title_name"))
-    for m in PIN.finditer(text):
+    for m in list(PIN.finditer(text)) + list(PIN_SPACED.finditer(text)):
         if PIN_CONTEXT.search(text[max(0, m.start() - 80):m.start()]):
             hits.append(Hit(m.start(), m.end(), "PIN", "pin_with_address_context"))
     if strict:
         for m in LONG_DIGITS.finditer(text):
-            if len(re.sub(r"\D", "", m.group())) >= 10:
+            if len(re.sub(r"\D", "", m.group())) >= 10 and not _admin_numeric(text, m.start()):
                 hits.append(Hit(m.start(), m.end(), "NUMERIC_ID", "strict_long_digits"))
     return hits
 
@@ -298,6 +330,21 @@ def _ner_hits(text: str) -> list[Hit]:
     return [Hit(e.start, e.end, e.kind, e.rule) for e in ner_layer.detect_entities(text)]
 
 
+_LETTERHEAD_PLACE_RULES = ("ner_location", "gazetteer_location", "address_street_pattern")
+
+
+def _is_letterhead_contact(text: str, h: Hit) -> bool:
+    """Only unlabelled organisation contact details qualify: a labelled value ('Mobile: ...'), a mobile
+    number or a free-mail address is personal wherever it appears."""
+    if h.rule.startswith("label_") or h.rule.endswith("_nextline"):
+        return False
+    if h.kind == "PHONE":
+        return h.rule == "landline_std"
+    if h.kind == "EMAIL":
+        return not FREE_MAIL.search(text[h.start:h.end])
+    return h.kind == "PIN" or h.rule in _LETTERHEAD_PLACE_RULES
+
+
 def _drop_facility_contacts(text: str, hits: list[Hit]) -> list[Hit]:
     """Hospital / lab letterhead contact details (phone, PIN, e-mail, place names in the first lines,
     above the first patient identifier) are not personal data and stay visible. If no patient identifier
@@ -315,10 +362,7 @@ def _drop_facility_contacts(text: str, hits: list[Hit]) -> list[Hit]:
             break
         pos = nl + 1
     head_end = min(head_end, pos)
-    exempt_rules = ("ocr_confusable_digits", "ner_location", "gazetteer_location", "address_street_pattern")
-    return [h for h in hits
-            if not (h.end <= head_end and not h.rule.endswith("_nextline")
-                    and (h.kind in ("PHONE", "PIN", "EMAIL") or h.rule in exempt_rules))]
+    return [h for h in hits if not (h.end <= head_end and _is_letterhead_contact(text, h))]
 
 
 def detect_hits(text: str, strict: bool = False) -> list[Hit]:
@@ -344,13 +388,27 @@ def collect_names(text: str, hits: list[Hit]) -> set[str]:
     return names
 
 
+_DOCTOR_CONTEXT = re.compile(r"(?i:dr|doctor|prof|professor)\.?[ \t]+(?:[A-Z][A-Za-z]*\.?[ \t]+){0,2}$")
+
+
 def propagate_names(text: str, names: set[str]) -> list[Hit]:
-    """Mask every whole-word occurrence of a known name token."""
+    """Mask whole-word occurrences of a known patient-name token written as Title or UPPER case. Skips
+    common / clinical words and occurrences that follow 'Dr.' (the doctor, not the patient)."""
     if not names:
         return []
-    rx = re.compile(r"(?<![A-Za-z])(?:" + "|".join(sorted(map(re.escape, names), key=len, reverse=True))
-                    + r")(?![A-Za-z])", re.IGNORECASE)
-    return [Hit(m.start(), m.end(), "NAME", "name_propagation") for m in rx.finditer(text)]
+    skip = ner_layer.common_words()
+    forms = sorted({f for n in names if n not in skip for f in (n.capitalize(), n.upper())},
+                   key=len, reverse=True)
+    if not forms:
+        return []
+    rx = re.compile(r"(?<![A-Za-z])(?:" + "|".join(map(re.escape, forms)) + r")(?![A-Za-z])")
+    out = []
+    for m in rx.finditer(text):
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        if _DOCTOR_CONTEXT.search(text[line_start:m.start()]):    # a doctor who shares the surname
+            continue
+        out.append(Hit(m.start(), m.end(), "NAME", "name_propagation"))
+    return out
 
 
 def _primary(members: list[Hit]) -> Hit:
@@ -444,7 +502,7 @@ def _is_hold(status) -> bool:
 @dataclass
 class PageInput:
     text: str = ""
-    spans: list = field(default_factory=list)      # (start, end, block_id) of released blocks, in text
+    spans: list = field(default_factory=list)      # (start, end, block position) of released blocks, in text
     confidence: Optional[float] = None
     held: bool = False
     hold_reasons: list = field(default_factory=list)
@@ -469,7 +527,7 @@ def _read_page(pg, doc_conf, doc_status=None) -> PageInput:
 
     held = _is_hold(pg.get("page_action")) or str(doc_status or "").upper() == "RFI_RESCAN_REQUIRED"
     pieces, spans, confs, pos = [], [], [], 0
-    for b in blocks:
+    for idx, b in enumerate(blocks):
         if held:
             val = b.get("raw_text")
         elif b.get("blocked_downstream"):
@@ -478,7 +536,7 @@ def _read_page(pg, doc_conf, doc_status=None) -> PageInput:
             val = b.get("downstream_value")
         if val is None:
             continue
-        spans.append((pos, pos + len(val), b.get("block_id")))
+        spans.append((pos, pos + len(val), idx))
         pieces.append(val)
         pos += len(val) + 1
         if b.get("calibrated_confidence") is not None:
@@ -505,14 +563,13 @@ def _build_text_blocks(page: PageInput, text: str, hits: list[Hit]):
     always painted over in the image. Offsets are exact because the page text is the released blocks
     joined by newlines and no hit ever crosses a newline.
     """
-    span_of = {bid: (s, t) for s, t, bid in page.spans}
+    span_of = {idx: (s, t) for s, t, idx in page.spans}      # keyed by position: ids may repeat or be missing
     out, pieces, cursor = [], [], 0
-    for b in page.blocks:
-        bid = b.get("block_id")
-        entry = {"block_id": bid, "evidence_id": b.get("evidence_id")}
+    for idx, b in enumerate(page.blocks):
+        entry = {"block_index": idx, "block_id": b.get("block_id"), "evidence_id": b.get("evidence_id")}
         entry.update({k: b.get(k) for k in GEOMETRY_FIELDS})
-        if bid in span_of:
-            lo, hi = span_of[bid]
+        if idx in span_of:
+            lo, hi = span_of[idx]
             kinds = sorted({k for h in hits if h.start < hi and h.end > lo for k in h.kinds()})
             piece = render(text, hits, lo, hi)
             entry.update(released=True, text=piece, redacted=bool(kinds), redaction_types=kinds,
@@ -691,6 +748,13 @@ def _squash(s: str) -> str:
 
 
 def residual_pii(masked_image_path: str, kept_texts: list, ocr_fn, known_names=()) -> int:
+    """Residual count over one OCR function or a list of them (independent engines): any engine that
+    can still read sensitive text makes the image fail."""
+    engines = list(ocr_fn) if isinstance(ocr_fn, (list, tuple)) else [ocr_fn]
+    return sum(_residual_one(masked_image_path, kept_texts, fn, known_names) for fn in engines)
+
+
+def _residual_one(masked_image_path: str, kept_texts: list, ocr_fn, known_names=()) -> int:
     """Independent check on the finished image: OCR it again and count sensitive spans that are still
     legible and are not text we deliberately left visible. Returns the number of residual spans
     (values are never returned or logged).
@@ -773,7 +837,17 @@ def _coordinate_system(doc: dict) -> dict:
     return cs
 
 
-def _review_reasons(strict: bool, ner_active: bool, image_status: str) -> list:
+def _ambiguous_ids(blocks: list) -> bool:
+    """True if block_id or evidence_id is missing or repeated on a page, so a downstream citation could
+    point at the wrong region."""
+    for key in ("block_id", "evidence_id"):
+        vals = [b.get(key) for b in blocks]
+        if any(v in (None, "") for v in vals) or len(set(vals)) != len(vals):
+            return True
+    return False
+
+
+def _review_reasons(strict: bool, ner_active: bool, image_status: str, ambiguous_ids: bool = False) -> list:
     """Why a page needs a person to look at it before it can move on (empty list = no review needed)."""
     reasons = []
     if strict:
@@ -782,6 +856,8 @@ def _review_reasons(strict: bool, ner_active: bool, image_status: str) -> list:
         reasons.append("NER_UNAVAILABLE")
     if image_status.startswith("NOT_RELEASED"):
         reasons.append(f"IMAGE_{image_status[len('NOT_RELEASED_'):]}")
+    if ambiguous_ids:
+        reasons.append("AMBIGUOUS_BLOCK_IDS")
     return reasons
 
 
@@ -820,10 +896,11 @@ def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = 
         text_blocks, masked = [], render(page.text, hits)
         if page.blocks:
             text_blocks, masked = _build_text_blocks(page, page.text, hits)
-            by_id = {b["block_id"]: b["evidence_id"] for b in text_blocks}
             for e in log:
-                e["block_ids"] = [bid for s, t, bid in page.spans if s < e["end"] and t > e["start"]]
-                e["evidence_ids"] = [by_id[bid] for bid in e["block_ids"] if by_id.get(bid)]
+                idxs = [i for s, t, i in page.spans if s < e["end"] and t > e["start"]]
+                e["block_indexes"] = idxs
+                e["block_ids"] = [text_blocks[i]["block_id"] for i in idxs]
+                e["evidence_ids"] = [text_blocks[i]["evidence_id"] for i in idxs if text_blocks[i]["evidence_id"]]
         total += len(log)
 
         releasable = not page.held or include_held
@@ -839,7 +916,7 @@ def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = 
                 _mask_page_image(doc, pno, pg, page, text_blocks, image_out_dir, verify_ocr, names)
                 if releasable else ("HELD", None, None))
 
-        reasons = _review_reasons(strict, ner_active, image_status)
+        reasons = _review_reasons(strict, ner_active, image_status, _ambiguous_ids(page.blocks))
         entry = {"page": pno, "status": status, "hold_reasons": page.hold_reasons,
                  "masked_text": masked, "ocr_confidence_min": page.confidence, "strict_mode": strict,
                  "ner_active": ner_active,
