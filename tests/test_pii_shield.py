@@ -284,6 +284,51 @@ class MissingNERModel(unittest.TestCase):
         self.assertIn("NER layer unavailable", str(ctx.exception))
 
 
+class HumanReviewGate(_ImageRunner, unittest.TestCase):
+    """A document that needs a person must not be reported as ready for extraction."""
+
+    def _low_confidence_doc(self):
+        doc = _doc(LINES)
+        for b in doc["pages"][0]["text_blocks"]:
+            b["calibrated_confidence"] = 0.40
+        return doc
+
+    def test_clean_document_is_ready(self):
+        out = pii_shield.shield_document(_doc(LINES))
+        self.assertFalse(out["needs_human_review"])
+        self.assertTrue(out["ready_for_extraction"])
+
+    def test_low_confidence_document_is_not_ready(self):
+        out = pii_shield.shield_document(self._low_confidence_doc())
+        self.assertTrue(out["needs_human_review"])
+        self.assertFalse(out["ready_for_extraction"])
+        self.assertEqual(out["pages"][0]["review_reasons"], ["LOW_OCR_CONFIDENCE"])
+        self.assertTrue(out["masked_text"].strip())      # text is still produced for the reviewer
+
+    def test_recorded_human_approval_releases_it(self):
+        out = pii_shield.shield_document(self._low_confidence_doc(), human_reviewed=True)
+        self.assertTrue(out["ready_for_extraction"])
+        self.assertTrue(out["human_review_approved"])
+
+    def test_approval_flag_is_false_when_no_review_was_needed(self):
+        out = pii_shield.shield_document(_doc(LINES), human_reviewed=True)
+        self.assertFalse(out["human_review_approved"])
+
+    def test_withheld_image_blocks_extraction(self):
+        page, _ = self._run(_doc(LINES), image_size=(W // 2, H // 2))      # size mismatch -> not released
+        self.assertEqual(page["review_reasons"], ["IMAGE_SIZE_MISMATCH"])
+        self.assertTrue(page["needs_human_review"])
+
+    def test_missing_ner_blocks_extraction(self):
+        os.environ["PII_NER_DISABLE"] = "1"
+        try:
+            out = pii_shield.shield_document(_doc(LINES))
+        finally:
+            del os.environ["PII_NER_DISABLE"]
+        self.assertFalse(out["ready_for_extraction"])
+        self.assertIn("NER_UNAVAILABLE", out["pages"][0]["review_reasons"])
+
+
 class ResidualVerification(unittest.TestCase):
     def _run(self, ocr_text):
         tmp = tempfile.mkdtemp()
@@ -424,3 +469,35 @@ class NER(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DbRunnerSetup(unittest.TestCase):
+    def test_imports_without_supabase_installed_or_called(self):
+        from squad2_pii import db_runner          # supabase / dotenv are imported lazily
+        self.assertTrue(callable(db_runner.run))
+
+    def test_env_search_covers_cwd_and_repo_root(self):
+        from squad2_pii import db_runner
+        paths = [str(p) for p in db_runner._env_file_candidates()]
+        self.assertEqual(paths[0], os.path.join(os.getcwd(), ".env"))
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(db_runner.__file__)))
+        self.assertIn(os.path.join(repo_root, ".env"), paths)
+
+    def test_env_file_in_working_directory_is_loaded(self):
+        from squad2_pii import db_runner
+        tmp, old = tempfile.mkdtemp(), os.getcwd()
+        with open(os.path.join(tmp, ".env"), "w") as fh:
+            fh.write("PII_TEST_ENV_VALUE=loaded\n")
+        os.chdir(tmp)
+        try:
+            found = db_runner._load_env()
+            self.assertEqual(os.environ.get("PII_TEST_ENV_VALUE"), "loaded")
+            self.assertEqual(os.path.realpath(found), os.path.realpath(os.path.join(tmp, ".env")))
+        finally:
+            os.chdir(old)
+            os.environ.pop("PII_TEST_ENV_VALUE", None)
+
+    def test_requirements_list_python_dotenv(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "requirements.txt")) as fh:
+            self.assertIn("python-dotenv", fh.read())

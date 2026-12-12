@@ -38,11 +38,17 @@ Never used or copied: `full_raw_audit_text` (contains unmasked PII).
 
 ```json
 {
-  "pii_shield_version": "1.2",
+  "pii_shield_version": "2.0",
+  "ner": {"available": true, "model": "en_core_web_sm", "reason": null},
   "masked_images_dir": "/abs/path/to/masked_images",
   "documents": [{
+    "schema_version": "1.0",
+    "coordinate_system": {"type": "normalized", "origin": "top_left", "units": "ratio_0_to_1",
+                          "reference_image": "masked_page_image", "geometry": "bounding_box_and_polygon"},
     "doc_id": "P01_Discharge_Summary",
     "case_id": "Patient_01",
+    "needs_human_review": false,
+    "human_review_approved": false,
     "ready_for_extraction": true,
     "masked_text": "...Patient's Name\n[NAME]\n...",
     "total_redactions": 6,
@@ -50,9 +56,24 @@ Never used or copied: `full_raw_audit_text` (contains unmasked PII).
       "page": 1,
       "status": "OK",
       "masked_text": "...",
+      "needs_human_review": false,
+      "review_reasons": [],
+      "image_status": "MASKED",
+      "coordinate_check": "VERIFIED",
+      "image_width_px": 1241, "image_height_px": 1754,
       "masked_image_path": "P01_Discharge_Summary_p1_masked.png",
       "masked_image_dir": "/abs/path/to/masked_images",
-      "redaction_log": [{"type": "NAME", "rule": "label_name_nextline", "block_ids": [6], ...}]
+      "text_blocks": [{
+        "block_id": 6, "evidence_id": "P01_Discharge_Summary:p1:b6",
+        "x": 0.12, "y": 0.34, "width": 0.65, "height": 0.035,
+        "polygon": [[0.12, 0.34], [0.77, 0.34], [0.77, 0.375], [0.12, 0.375]],
+        "bounding_box": [[149, 596], [955, 596], [955, 658], [149, 658]],
+        "released": true, "text": "[NAME]", "redacted": true,
+        "redaction_types": ["NAME"], "masked_text_span": [40, 46]
+      }],
+      "redaction_log": [{"type": "NAME", "rule": "label_name_nextline", "all_types": ["NAME"],
+                         "all_rules": ["label_name_nextline"], "block_ids": [6],
+                         "evidence_ids": ["P01_Discharge_Summary:p1:b6"], "...": "no original values"}]
     }]
   }]
 }
@@ -61,6 +82,8 @@ Never used or copied: `full_raw_audit_text` (contains unmasked PII).
 **Images**: one PNG per page with PII regions blacked out using the OCR block bounding boxes. File names are `{doc_id}_p{N}_masked.png`. Only the basename is stored in the JSON so patient-name folders never leak.
 
 Team 3 should only process documents with `ready_for_extraction: true` and read `masked_text` (and optionally the masked images).
+
+`ready_for_extraction` is **false** while any page needs human review (`needs_human_review: true`, with the reasons in `review_reasons`: `LOW_OCR_CONFIDENCE`, `NER_UNAVAILABLE`, or `IMAGE_<status>` when the masked image was withheld). The masked text is still produced so a reviewer can look at it. After a person approves a document, call `shield_document(..., human_reviewed=True)`; that sets `ready_for_extraction` and records `human_review_approved: true`. `db_runner` does not advance a document, or its case, while review is outstanding.
 
 Placeholders: `[NAME] [ADDRESS] [PIN] [PHONE] [AADHAAR] [MRN] [DOB] [EMAIL] [ABHA_ID] [PAN] [NUMERIC_ID]`.
 
@@ -74,18 +97,22 @@ Placeholders: `[NAME] [ADDRESS] [PIN] [PHONE] [AADHAAR] [MRN] [DOB] [EMAIL] [ABH
 - Reader holds are respected. Held pages emit **no text** and (unless `--include-held`) no image.
 - Blocks the Reader blocked (`blocked_downstream: true`) are skipped.
 - The redaction log never holds the original value.
-- Calibrated OCR confidence < 0.60 → strict mode + `needs_human_review`.
+- Calibrated OCR confidence < 0.60 → strict mode, `needs_human_review`, and `ready_for_extraction: false` until a person approves.
 
-## Results on the supplied dataset (Patient_01–05, 20 documents)
+## Results on the supplied dataset (Patient_01-05, 20 documents)
 
-- 20 documents released by the Reader, all masked: **60 redactions, 0 leaks**, clinical facts preserved.
-- **20 masked images** produced under `masked_images/`.
-- `case_id` is `Patient_01` etc.; folder names containing patient names are never copied into the JSON.
+Measured with Tesseract standing in for PaddleOCR and `en_core_web_sm`; re-measure with the real engine.
+
+- **0 patient values leaked** in the output JSON or in an OCR re-read of the released images (the only hits were hospital letterhead text, which is kept by design).
+- 80-96 redactions depending on OCR mode; age/sex and clinical content preserved (37 of 37 age/sex mentions).
+- 17-19 of 20 masked images released with `--verify-images`; the rest are withheld for review.
+- 10-15 of 20 documents `ready_for_extraction`; the others are waiting on human review (low OCR confidence or a withheld image).
+- This is a small synthetic set. It is not evidence of accuracy on real documents; see `VALIDATION.md`.
 
 ## Known limits
 
 - Unlabelled names/places rely on the NER model; `en_core_web_sm` is the minimum, use `en_core_web_trf` in production.
-- Image redaction depends on OCR bounding boxes; if a block has no `bounding_box`, that span is only masked in text.
+- Image redaction depends on OCR bounding boxes. If a box that must be painted is missing, malformed or in the wrong frame, the image is **withheld** (`NOT_RELEASED_*`) and the page goes to review; text is still masked. Text the OCR never detected can only be caught by `--verify-images`.
 - Handwritten or very noisy scans need re-testing. Add Presidio/NER if real documents show misses.
 
 

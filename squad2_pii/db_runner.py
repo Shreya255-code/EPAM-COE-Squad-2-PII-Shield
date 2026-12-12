@@ -9,12 +9,15 @@ This file does NOT change pii_shield.py. It only:
              masked PNGs to 'processed-previews/masked/...',
              claims_cases.sanitized_master_bundle_json / pii_audit_summary / pipeline_stage.
 
-Run (from the squad2_pii/ folder):
+Run from the repository root (credentials come from the environment or a .env file, see _load_env):
     export SUPABASE_URL="https://xxxx.supabase.co"
     export SUPABASE_SERVICE_KEY="<service_role key>"
-    python db_runner.py                       # every case at pipeline_stage = PENDING_PII
-    python db_runner.py PA-2026-TEST01        # only these case numbers
-    python db_runner.py --dry-run             # do everything except write to Supabase
+    python -m squad2_pii.db_runner                    # every case at pipeline_stage = PENDING_PII
+    python -m squad2_pii.db_runner PA-2026-TEST01     # only these case numbers
+    python -m squad2_pii.db_runner --dry-run          # do everything except write to Supabase
+(`python db_runner.py` from inside squad2_pii/ also works.)
+
+A document that needs human review is NOT advanced: it stays at PENDING_PII and its case is not moved on.
 """
 import os
 import re
@@ -23,7 +26,10 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import pii_shield
+try:
+    from . import pii_shield
+except ImportError:          # run as a plain script from inside squad2_pii/
+    import pii_shield
 
 PREVIEW_BUCKET = "processed-previews"
 STAGE_IN, STAGE_OUT = "PENDING_PII", "PENDING_FHIR"
@@ -38,9 +44,30 @@ def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _env_file_candidates():
+    here = Path(__file__).resolve().parent
+    return [Path.cwd() / ".env", here / ".env", here.parent / ".env", here.parent.parent / ".env"]
+
+
+def _load_env():
+    """Load the first .env found (working dir, this folder, then its parents). Variables already
+    exported in the shell win. python-dotenv is optional at runtime: without it only the real
+    environment is used."""
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        print("[warn] python-dotenv not installed; using exported environment variables only.",
+              file=sys.stderr)
+        return None
+    for candidate in _env_file_candidates():
+        if candidate.is_file():
+            load_dotenv(candidate)
+            return candidate
+    return None
+
+
 def connect():
-    from dotenv import load_dotenv
-    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+    _load_env()
     from supabase import create_client
     url, key = os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_SERVICE_KEY")
     if not url or not key:

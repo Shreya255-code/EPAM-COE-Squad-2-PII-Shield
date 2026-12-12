@@ -773,8 +773,25 @@ def _coordinate_system(doc: dict) -> dict:
     return cs
 
 
+def _review_reasons(strict: bool, ner_active: bool, image_status: str) -> list:
+    """Why a page needs a person to look at it before it can move on (empty list = no review needed)."""
+    reasons = []
+    if strict:
+        reasons.append("LOW_OCR_CONFIDENCE")
+    if not ner_active:
+        reasons.append("NER_UNAVAILABLE")
+    if image_status.startswith("NOT_RELEASED"):
+        reasons.append(f"IMAGE_{image_status[len('NOT_RELEASED_'):]}")
+    return reasons
+
+
 def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = None,
-                    known_names=(), verify_ocr=None) -> dict:
+                    known_names=(), verify_ocr=None, human_reviewed: bool = False) -> dict:
+    """Mask one Reader document.
+
+    ``ready_for_extraction`` is False while any page needs human review (low OCR confidence, NER model
+    missing, masked image withheld). Pass ``human_reviewed=True`` only after a person has approved the
+    document; the approval is recorded in ``human_review_approved``."""
     pages_in = _first(doc, ["pages", "page_results", "ocr_pages"])
     if pages_in is None:
         pages_in = [{"text": _first(doc, ["text", "ocr_text", "content"], "")}]
@@ -822,10 +839,11 @@ def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = 
                 _mask_page_image(doc, pno, pg, page, text_blocks, image_out_dir, verify_ocr, names)
                 if releasable else ("HELD", None, None))
 
+        reasons = _review_reasons(strict, ner_active, image_status)
         entry = {"page": pno, "status": status, "hold_reasons": page.hold_reasons,
                  "masked_text": masked, "ocr_confidence_min": page.confidence, "strict_mode": strict,
                  "ner_active": ner_active,
-                 "needs_human_review": strict or not ner_active or image_status.startswith("NOT_RELEASED"),
+                 "needs_human_review": bool(reasons), "review_reasons": reasons,
                  "redaction_log": log,
                  "image_width_px": page.width_px, "image_height_px": page.height_px,
                  "text_blocks": text_blocks,
@@ -835,6 +853,8 @@ def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = 
             entry["masked_image_dir"] = os.path.abspath(image_out_dir)
         pages_out.append(entry)
 
+    needs_review = any(p["needs_human_review"] for p in pages_out)
+    has_text = any(p["masked_text"].strip() for p in pages_out if p["status"] == "OK")
     src = _first(doc, ["source_file", "file", "filename", "source", "image"])
     return {"schema_version": SCHEMA_VERSION,
             "coordinate_system": _coordinate_system(doc),
@@ -846,7 +866,9 @@ def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = 
             "pii_shield_version": VERSION,
             "ner": ner_layer.status(),
             "reader_status": doc.get("document_status"),
-            "ready_for_extraction": any(p["masked_text"].strip() for p in pages_out if p["status"] == "OK"),
+            "needs_human_review": needs_review,
+            "human_review_approved": bool(human_reviewed and needs_review),
+            "ready_for_extraction": has_text and (not needs_review or human_reviewed),
             "masked_text": "\n".join(ok_texts),
             "total_redactions": total,
             "pages": pages_out}
@@ -928,7 +950,8 @@ def main(argv):
 
     docs = result["documents"]
     pages = [p for d in docs for p in d["pages"]]
-    print(f"{len(docs)} documents | usable: {sum(d['ready_for_extraction'] for d in docs)} | "
+    print(f"{len(docs)} documents | ready: {sum(d['ready_for_extraction'] for d in docs)} | "
+          f"awaiting human review: {sum(d['needs_human_review'] for d in docs)} | "
           f"held by Reader: {sum(p['status'].startswith('HELD') for p in pages)} | "
           f"redactions: {sum(d['total_redactions'] for d in docs)} | "
           f"strict/human-review pages: {sum(p['needs_human_review'] for p in pages)} | "
