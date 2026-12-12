@@ -1,18 +1,4 @@
-"""PII Shield (Sprint 1, Team 2): masks personal data in Reader OCR JSON, text and page images.
 
-Public API (unchanged): ``mask_text``, ``shield_document``, ``shield``, ``load_inputs``, ``VERSION``.
-
-Detection is layered, strictest evidence first:
-  1. structured identifiers (Aadhaar with Verhoeff check, ABHA, PAN, phone, e-mail, MRN, PIN)
-  2. label rules ("Patient: ...", "DOB: ...", next-line values)
-  3. NER (ner_layer.py) for people and places in running text
-  4. name propagation: every other occurrence of a name found above is masked too
-
-Coordinates: the Reader's Geometry Contract 1.0 fields (evidence_id, x/y/width/height, polygon,
-bounding_box) are carried through unchanged on every page's ``text_blocks`` so the Evidence Viewer can
-anchor citations. Page pixel size is preserved, and ``coordinate_system.reference_image`` is set to
-``masked_page_image``.
-"""
 import glob
 import json
 import math
