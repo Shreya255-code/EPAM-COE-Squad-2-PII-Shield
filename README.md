@@ -83,7 +83,7 @@ Never used or copied: `full_raw_audit_text` (contains unmasked PII).
 
 Team 3 should only process documents with `ready_for_extraction: true` and read `masked_text` (and optionally the masked images).
 
-`ready_for_extraction` is **false** while any page needs human review (`needs_human_review: true`, with the reasons in `review_reasons`: `LOW_OCR_CONFIDENCE`, `NER_UNAVAILABLE`, `IMAGE_<status>` when the masked image was withheld, `AMBIGUOUS_BLOCK_IDS`, `MULTIPLE_PATIENTS_SUSPECTED`, `LABEL_WITHOUT_VALUE`, `SPARSE_OCR_TEXT`). The masked text is still produced so a reviewer can look at it. After a person approves a document, call `shield_document(..., human_reviewed=True)`; that sets `ready_for_extraction` and records `human_review_approved: true`. `db_runner` does not advance a document, or its case, while review is outstanding.
+`ready_for_extraction` is **false** while any page needs human review (`needs_human_review: true`, with the reasons in `review_reasons`: `LOW_OCR_CONFIDENCE`, `NER_UNAVAILABLE`, `IMAGE_<status>` when the masked image was withheld, `AMBIGUOUS_BLOCK_IDS`, `BLOCKS_WITHOUT_GEOMETRY`, `MULTIPLE_PATIENTS_SUSPECTED`, `LABEL_WITHOUT_VALUE`, `SPARSE_OCR_TEXT`). The masked text is still produced so a reviewer can look at it. After a person approves a document, call `shield_document(..., human_reviewed=True)`; that sets `ready_for_extraction` and records `human_review_approved: true`. `db_runner` does not advance a document, or its case, while review is outstanding, and does not upload the masked image of a page that needs review (`image_status: NOT_RELEASED_PENDING_REVIEW`).
 
 Placeholders: `[NAME] [ADDRESS] [PIN] [PHONE] [AADHAAR] [MRN] [DOB] [EMAIL] [ABHA_ID] [PAN] [NUMERIC_ID]`.
 

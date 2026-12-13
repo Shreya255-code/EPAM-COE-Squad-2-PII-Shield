@@ -676,6 +676,24 @@ def resolve_block_rect(block: dict, size, pad: int = IMAGE_PAD_PX):
     return rect, None, cross_checked
 
 
+def _missing_geometry(text_blocks: list) -> bool:
+    """True if any released block has no usable coordinates, redacted or not: a citation to it could not
+    be located on the page."""
+    return any(b["released"] and not _points(b.get("bounding_box")) and _normalized_rect(b) is None
+               for b in text_blocks)
+
+
+def _image_size(path):
+    """(width, height) of an image file, or None if it cannot be read."""
+    if not HAS_PIL or not path:
+        return None
+    try:
+        with Image.open(path) as im:
+            return im.size
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+
+
 def redact_image(image_path: str, rects: list, out_path: str, expected_size=None, fill=(0, 0, 0)) -> str:
     """Paint every pixel rectangle ``(x0, y0, x1, y1)`` black and save. Returns "MASKED" or the reason the
     image was NOT released; it never raises on bad input. The output has exactly the input's pixel size,
@@ -718,7 +736,7 @@ def _boxes_to_paint(text_blocks: list, size):
             return None, problem, False
         rects.append(rect)
         verified = verified and cross
-    return rects, None, verified
+    return rects, None, verified and bool(rects)      # nothing painted means nothing was cross-checked
 
 
 def tesseract_ocr_text(image_path: str) -> str:
@@ -868,7 +886,8 @@ def _ambiguous_ids(blocks: list) -> bool:
 
 
 def _review_reasons(strict: bool, ner_active: bool, image_status: str, ambiguous_ids: bool = False,
-                    multi_patient: bool = False, orphan_label: bool = False, sparse: bool = False) -> list:
+                    multi_patient: bool = False, orphan_label: bool = False, sparse: bool = False,
+                    missing_geometry: bool = False) -> list:
     """Why a page needs a person to look at it before it can move on (empty list = no review needed)."""
     reasons = []
     if strict:
@@ -885,6 +904,8 @@ def _review_reasons(strict: bool, ner_active: bool, image_status: str, ambiguous
         reasons.append("LABEL_WITHOUT_VALUE")
     if sparse:
         reasons.append("SPARSE_OCR_TEXT")
+    if missing_geometry:
+        reasons.append("BLOCKS_WITHOUT_GEOMETRY")
     return reasons
 
 
@@ -946,15 +967,27 @@ def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = 
                 _mask_page_image(doc, pno, pg, page, text_blocks, image_out_dir, verify_ocr, names)
                 if releasable else ("HELD", None, None))
 
+        # The Reader did not report the page size: take it from the page image itself.
+        width, height = page.width_px, page.height_px
+        if not (width and height):
+            size = _image_size(_resolve_image_path(doc, pno, pg if isinstance(pg, dict) else None))
+            if size:
+                width, height = size
+
+        missing_geometry = _missing_geometry(text_blocks)
+        if missing_geometry and coord_check:
+            coord_check = "INCOMPLETE"
+
         sparse = len(re.sub(r"\s", "", page.text)) < MIN_PAGE_CHARS      # little text read: the OCR may have missed regions
         reasons = _review_reasons(strict, ner_active, image_status, _ambiguous_ids(page.blocks),
-                                  multi_patient, _label_without_value(page.text), sparse)
+                                  multi_patient, _label_without_value(page.text), sparse,
+                                  missing_geometry)
         entry = {"page": pno, "status": status, "hold_reasons": page.hold_reasons,
                  "masked_text": masked, "ocr_confidence_min": page.confidence, "strict_mode": strict,
                  "ner_active": ner_active,
                  "needs_human_review": bool(reasons), "review_reasons": reasons,
                  "redaction_log": log,
-                 "image_width_px": page.width_px, "image_height_px": page.height_px,
+                 "image_width_px": width, "image_height_px": height,
                  "text_blocks": text_blocks,
                  "image_status": image_status, "coordinate_check": coord_check,
                  "masked_image_path": image_name}

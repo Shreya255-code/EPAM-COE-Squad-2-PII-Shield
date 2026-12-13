@@ -147,11 +147,16 @@ def run_squad2(raw_doc, case_number, img_dir):
 
 
 def upload_masked_images(sb, out, case_number, img_dir, dry):
-    """Push masked PNGs to Storage and replace the local temp path by the storage key."""
+    """Push masked PNGs to Storage and replace the local temp path by the storage key. A page that still
+    needs human review is not uploaded (unless the document was approved): it gets no image path."""
     for pg in out["pages"]:
         pg.pop("masked_image_dir", None)
         name = pg.get("masked_image_path")
         if not name:
+            continue
+        if pg["needs_human_review"] and not out["human_review_approved"]:
+            pg["masked_image_path"] = None
+            pg["image_status"] = "NOT_RELEASED_PENDING_REVIEW"
             continue
         key = f"masked/{_safe(case_number)}/{name}"
         if not dry:

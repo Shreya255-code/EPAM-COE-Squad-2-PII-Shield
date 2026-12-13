@@ -467,6 +467,49 @@ class NER(unittest.TestCase):
             del os.environ["PII_NER_DISABLE"]
 
 
+class GeometryAndReleaseGate(unittest.TestCase):
+    TEXT = "Diagnosis: Cataract of the right eye, planned surgery"
+    BOX = [[10, 10], [500, 10], [500, 40], [10, 40]]
+
+    def shield(self, block, page_size=True):
+        from PIL import Image
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        img = os.path.join(tmp.name, "a.png")
+        Image.new("RGB", (800, 600), "white").save(img)
+        page = {"page_number": 1, "preprocessed_image_path": img, "text_blocks": [
+            {"block_id": 1, "evidence_id": "D:p1:b1", "downstream_value": self.TEXT,
+             "calibrated_confidence": 0.99, **block}]}
+        if page_size:
+            page.update(image_width_px=800, image_height_px=600)
+        return pii_shield.shield_document({"document_id": "D", "pages": [page]},
+                                          image_out_dir=os.path.join(tmp.name, "out"))
+
+    def test_block_without_geometry_needs_review(self):
+        out = self.shield({})
+        page = out["pages"][0]
+        self.assertIn("BLOCKS_WITHOUT_GEOMETRY", page["review_reasons"])
+        self.assertEqual(page["coordinate_check"], "INCOMPLETE")
+        self.assertFalse(out["ready_for_extraction"])
+
+    def test_page_size_is_read_from_the_image(self):
+        page = self.shield({"bounding_box": self.BOX}, page_size=False)["pages"][0]
+        self.assertEqual((page["image_width_px"], page["image_height_px"]), (800, 600))
+        self.assertEqual(page["coordinate_check"], "BOUNDS_ONLY")
+
+    def test_page_needing_review_is_not_uploaded(self):
+        from unittest import mock
+        from squad2_pii import db_runner
+        sb = mock.MagicMock()
+        out = {"human_review_approved": False,
+               "pages": [{"needs_human_review": True, "masked_image_path": "D_p1_masked.png"}]}
+        db_runner.upload_masked_images(sb, out, "CASE-1", "unused", dry=False)
+        sb.storage.from_.assert_not_called()
+        self.assertIsNone(out["pages"][0]["masked_image_path"])
+        self.assertEqual(out["pages"][0]["image_status"], "NOT_RELEASED_PENDING_REVIEW")
+
+
+
 if __name__ == "__main__":
     unittest.main()
 
