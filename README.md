@@ -85,6 +85,16 @@ Team 3 should only process documents with `ready_for_extraction: true` and read 
 
 `ready_for_extraction` is **false** while any page needs human review (`needs_human_review: true`, with the reasons in `review_reasons`: `LOW_OCR_CONFIDENCE`, `NER_UNAVAILABLE`, `IMAGE_<status>` when the masked image was withheld, `AMBIGUOUS_BLOCK_IDS`, `BLOCKS_WITHOUT_GEOMETRY`, `MULTIPLE_PATIENTS_SUSPECTED`, `LABEL_WITHOUT_VALUE`, `SPARSE_OCR_TEXT`). The masked text is still produced so a reviewer can look at it. After a person approves a document, call `shield_document(..., human_reviewed=True)`; that sets `ready_for_extraction` and records `human_review_approved: true`. `db_runner` does not advance a document, or its case, while review is outstanding, and does not upload the masked image of a page that needs review (`image_status: NOT_RELEASED_PENDING_REVIEW`).
 
+### Which masked pages may be displayed
+
+Show a masked page image only if **all** of these are true:
+
+1. The page has `image_status: "MASKED"`.
+2. The page has `needs_human_review: false`, or its document has `human_review_approved: true`.
+3. The page has `image_width_px` and `image_height_px`.
+
+If any of these fields is missing, as on pages saved by older versions, do **not** show the image. A masked PNG existing in storage is not proof that it is safe. Reprocess the document, then apply the rule again.
+
 Placeholders: `[NAME] [ADDRESS] [PIN] [PHONE] [AADHAAR] [MRN] [DOB] [EMAIL] [ABHA_ID] [PAN] [NUMERIC_ID]`.
 
 ## Masked vs kept
