@@ -6,6 +6,9 @@ from functools import lru_cache
 from typing import Iterator, List, Optional, Tuple
 
 DEFAULT_MODEL = "en_core_web_sm"
+# Model versions the shield is allowed to run with. Keep in step with requirements.txt.
+PINNED_MODELS = {"en_core_web_sm": "3.8.0", "en_core_web_trf": "3.8.0"}
+_PROBE = "Rahul Sharma travelled to Mumbai yesterday."
 
 PERSON_LABELS = frozenset({"PERSON"})
 LOCATION_LABELS = frozenset({"GPE", "LOC"})   # FAC is too noisy on clinical phrases
@@ -111,13 +114,30 @@ def _model_name() -> str:
 
 
 def status() -> dict:
-    """Report whether the NER layer is active, for audit output and startup logs."""
+    """Startup check for the NER layer, also recorded in the output. ``available`` is True only when the
+    model loads, is the pinned version and finds a person in a probe sentence; anything else fails closed."""
     if os.getenv("PII_NER_DISABLE") == "1":
-        return {"available": False, "model": None, "reason": "disabled"}
+        return {"available": False, "model": None, "version": None, "reason": "disabled"}
     name = _model_name()
-    if _load(name) is None:
-        return {"available": False, "model": name, "reason": "spaCy or model not installed"}
-    return {"available": True, "model": name, "reason": None}
+    nlp = _load(name)
+    if nlp is None:
+        return {"available": False, "model": name, "version": None, "reason": "spaCy or model not installed"}
+    version = nlp.meta.get("version")
+    # A model outside the table can be used only if the operator pins its version explicitly.
+    pinned = PINNED_MODELS.get(name) or os.getenv("PII_NER_MODEL_VERSION")
+    reason = None
+    if not pinned:
+        reason = "model version is not pinned (set PII_NER_MODEL_VERSION)"
+    elif version != pinned:
+        reason = f"model version {version} does not match pinned {pinned}"
+    elif not _probe_ok(name):
+        reason = "model failed the startup probe (no person found)"
+    return {"available": reason is None, "model": name, "version": version, "reason": reason}
+
+
+@lru_cache(maxsize=4)
+def _probe_ok(model_name: str) -> bool:
+    return any(e.label_ in PERSON_LABELS for e in _load(model_name)(_PROBE).ents)
 
 
 def _lines(text: str) -> Iterator[Tuple[int, str]]:
@@ -262,3 +282,9 @@ def _dedupe(entities: List[Entity]) -> List[Entity]:
             seen.add(key)
             out.append(e)
     return out
+
+
+if __name__ == "__main__":      # python -m squad2_pii.ner_layer : deployment / CI startup check
+    _state = status()
+    print(_state)
+    raise SystemExit(0 if _state["available"] else 1)

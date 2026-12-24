@@ -18,6 +18,7 @@ Run from the repository root (credentials come from the environment or a .env fi
 (`python db_runner.py` from inside squad2_pii/ also works.)
 
 A document that needs human review is NOT advanced: it stays at PENDING_PII and its case is not moved on.
+A named reviewer can resolve such a hold with ``python -m squad2_pii.review`` (see the README).
 """
 import os
 import re
@@ -137,11 +138,12 @@ def verifiers():
     return engines
 
 
-def run_squad2(raw_doc, case_number, img_dir):
+def run_squad2(raw_doc, case_number, img_dir, human_reviewed=False):
     """Every masked image is re-read by the available OCR engines and withheld if PII is still legible.
     Set PII_VERIFY_IMAGES=0 to switch that off (not recommended)."""
     verify = verifiers() if os.getenv("PII_VERIFY_IMAGES") != "0" else None
-    out = pii_shield.shield_document(raw_doc, include_held=False, image_out_dir=img_dir, verify_ocr=verify)
+    out = pii_shield.shield_document(raw_doc, include_held=False, image_out_dir=img_dir, verify_ocr=verify,
+                                     human_reviewed=human_reviewed)
     out["case_id"] = case_number
     return out
 
@@ -176,6 +178,7 @@ def audit_of(out):
             "total_redactions": out["total_redactions"],
             "redactions_by_type": types,
             "needs_human_review": any(p["needs_human_review"] for p in out["pages"]),
+            "review_approval": out.get("review_approval"),
             "completed_at_utc": _now()}
 
 
@@ -198,7 +201,8 @@ def save_case(sb, case_uuid, case_number, outs, dry):
     summary = {"documents": len(outs),
                "total_redactions": sum(o["total_redactions"] for o in outs),
                "documents_needing_review": [o["doc_id"] for o in outs
-                                            if any(p["needs_human_review"] for p in o["pages"])]}
+                                            if any(p["needs_human_review"] for p in o["pages"])
+                                            and not o.get("human_review_approved")]}
     if not dry:
         sb.table("claims_cases").update({
             "sanitized_master_bundle_json": bundle, "pii_audit_summary": summary,

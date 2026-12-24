@@ -95,6 +95,26 @@ Show a masked page image only if **all** of these are true:
 
 If any of these fields is missing, as on pages saved by older versions, do **not** show the image. A masked PNG existing in storage is not proof that it is safe. Reprocess the document, then apply the rule again.
 
+### NER model setup and startup check
+
+```bash
+pip install -r requirements.txt          # installs spaCy and the pinned en_core_web_sm 3.8.0
+python -m squad2_pii.ner_layer           # exit code 0 only if the model is usable
+```
+
+The CLI and `db_runner` run the same check at startup: the model must load, be the pinned version and pass a probe sentence. If this module is installed from a parent project's requirements file, that file must include this one (`-r <path>/requirements.txt`). `en_core_web_trf` must also be version 3.8.0; any other model needs `PII_NER_MODEL_VERSION`.
+
+### Resolving review holds
+
+```bash
+python -m squad2_pii.review new-token asha      # once; put the printed name:hash in PII_REVIEWERS
+python -m squad2_pii.review list
+python -m squad2_pii.review show PA-1 <doc_id> --out ./review_tmp
+python -m squad2_pii.review approve PA-1 <doc_id> --fingerprint <value> --reason "checked against the scan"
+```
+
+`approve` processes the document again and refuses if the result differs from what `show` displayed. `NER_UNAVAILABLE` can never be approved, and a withheld image stays withheld. The approval (reviewer, time, reason, resolved reasons) is stored with the document. Delete `./review_tmp` afterwards. This is an application-level control: anyone with the Supabase service key or write access to `PII_REVIEWERS` can get around it.
+
 Placeholders: `[NAME] [ADDRESS] [PIN] [PHONE] [AADHAAR] [MRN] [DOB] [EMAIL] [ABHA_ID] [PAN] [NUMERIC_ID]`.
 
 ## Masked vs kept

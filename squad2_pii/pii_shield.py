@@ -465,7 +465,7 @@ def ensure_ner(allow_missing: bool = False) -> dict:
     if not status["available"] and not allow_missing:
         raise NERUnavailableError(
             f"NER layer unavailable ({status['reason']}). Names and places in running text would NOT be "
-            "masked. Install it: pip install spacy && python -m spacy download en_core_web_sm  "
+            "masked. Install the pinned model: pip install -r requirements.txt  "
             "(or pass --allow-no-ner / set PII_ALLOW_NO_NER=1 to run rules-only, with pages flagged "
             "for human review).")
     return status
@@ -909,13 +909,18 @@ def _review_reasons(strict: bool, ner_active: bool, image_status: str, ambiguous
     return reasons
 
 
+# Review reasons no approval can clear: the cause must be fixed and the document processed again.
+NON_RESOLVABLE_REASONS = frozenset({"NER_UNAVAILABLE"})
+
+
 def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = None,
                     known_names=(), verify_ocr=None, human_reviewed: bool = False) -> dict:
     """Mask one Reader document.
 
     ``ready_for_extraction`` is False while any page needs human review (low OCR confidence, NER model
     missing, masked image withheld). Pass ``human_reviewed=True`` only after a person has approved the
-    document; the approval is recorded in ``human_review_approved``."""
+    document (see ``squad2_pii.review``); the approval is recorded in ``human_review_approved``. It has no
+    effect while a page carries a reason in ``NON_RESOLVABLE_REASONS``."""
     pages_in = _first(doc, ["pages", "page_results", "ocr_pages"])
     if pages_in is None:
         pages_in = [{"text": _first(doc, ["text", "ocr_text", "content"], "")}]
@@ -996,6 +1001,8 @@ def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = 
         pages_out.append(entry)
 
     needs_review = any(p["needs_human_review"] for p in pages_out)
+    blocked = any(NON_RESOLVABLE_REASONS & set(p["review_reasons"]) for p in pages_out)
+    approved = bool(human_reviewed and needs_review and not blocked)
     has_text = any(p["masked_text"].strip() for p in pages_out if p["status"] == "OK")
     src = _first(doc, ["source_file", "file", "filename", "source", "image"])
     return {"schema_version": SCHEMA_VERSION,
@@ -1009,8 +1016,8 @@ def shield_document(doc: dict, include_held: bool = False, image_out_dir: str = 
             "ner": ner_layer.status(),
             "reader_status": doc.get("document_status"),
             "needs_human_review": needs_review,
-            "human_review_approved": bool(human_reviewed and needs_review),
-            "ready_for_extraction": has_text and (not needs_review or human_reviewed),
+            "human_review_approved": approved,
+            "ready_for_extraction": has_text and (not needs_review or approved),
             "masked_text": "\n".join(ok_texts),
             "total_redactions": total,
             "pages": pages_out}
@@ -1084,7 +1091,7 @@ def main(argv):
 
     if not ner["available"]:
         print(f"[warn] NER layer inactive ({ner['reason']}); only rules and labels are used. "
-              "pip install spacy && python -m spacy download en_core_web_sm", file=sys.stderr)
+              "pip install -r requirements.txt", file=sys.stderr)
 
     result = shield([d for a in inputs for d in load_inputs(a)], include_held, image_out_dir, verify_ocr)
     with open(out_json, "w", encoding="utf-8") as f:
