@@ -104,6 +104,8 @@ python -m squad2_pii.ner_layer           # exit code 0 only if the model is usab
 
 The CLI and `db_runner` run the same check at startup: the model must load, be the pinned version and pass a probe sentence. If this module is installed from a parent project's requirements file, that file must include this one (`-r <path>/requirements.txt`). `en_core_web_trf` must also be version 3.8.0; any other model needs `PII_NER_MODEL_VERSION`.
 
+**Use `pip install -r requirements-trf.txt` in production.** The small model misses many names written inside sentences or in capitals (see [EVIDENCE.md](EVIDENCE.md)).
+
 ### Resolving review holds
 
 ```bash

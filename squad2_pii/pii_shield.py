@@ -123,6 +123,11 @@ MAX_ADDR_LINES = 3
 STREET_WORD = re.compile(
     r"(?i)\b(?:road|rd|nagar|marg|path|vihar|colony|chowk|street|st|lane|sector|mohalla|enclave|bazaar|"
     r"civil\s+lines|house\s+no|flat|plot\s+no|ward\s+no|apartments?|society|extension|puram|ganj|gali)\b")
+# A locality named in a sentence ("lives at Laxmi Vihar"). The residence cue keeps clinical phrases out.
+RESIDENCE_LOCALITY = re.compile(
+    r"\b(?i:lives?|living|resides?|residing|resident|stays?|staying)[ \t]+(?i:at|in|of)[ \t]+"
+    r"((?:[A-Z][A-Za-z]*[ \t]+){1,4}(?i:road|nagar|marg|path|vihar|colony|chowk|street|lane|enclave|bazaar|"
+    r"society|puram|ganj|mohalla)\b)")
 NUMERIC_KINDS = ("AADHAAR", "PHONE", "MRN", "DOB")
 NUMERIC_RUN = re.compile(r"[A-Za-z]{0,5}[\-#]?[+\d][\d \t\-,/+.]*\d|[A-Za-z]{0,5}[\-#]?\d")
 _NEXT_FIELD = re.compile(r"\s{2,}|\s+(?=[A-Za-z/]{2,15}:)|\s+\|")
@@ -310,6 +315,7 @@ def _address_line_hits(text: str) -> list[Hit]:
             start = pos + (len(line) - len(line.lstrip()))
             hits.append(Hit(start, start + len(body), "ADDRESS", "address_street_pattern"))
         pos += len(line) + 1
+    hits += [Hit(m.start(1), m.end(1), "ADDRESS", "residence_locality") for m in RESIDENCE_LOCALITY.finditer(text)]
     return hits
 
 

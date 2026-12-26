@@ -431,6 +431,13 @@ class Rules(unittest.TestCase):
         self.assertNotIn("Station Road", m)
         self.assertNotIn("B-12", m)
 
+    def test_locality_after_residence_cue_is_masked(self):
+        for t, secret in (("She is residing in Rajendra Nagar with her son.", "Rajendra Nagar"),
+                          ("A resident of Old Subhash Colony, brought at night.", "Subhash Colony")):
+            self.assertNotIn(secret, pii_shield.mask_text(t)[0], t)
+        t = "Patient is living with a Critical Path plan and resides in the ICU ward."
+        self.assertNotIn("residence_locality", [e["rule"] for e in pii_shield.mask_text(t)[1]])
+
     def test_clinical_lines_survive_ocr_noise(self):
         t = "PROCEDURE: RIGHT EYE Phacoemulsification with Foldable Hydrophobic Acrylic IOL (SEO20A)"
         self.assertEqual(pii_shield.mask_text(t)[0], t)
